@@ -42,16 +42,27 @@ pub const DEFAULT_IMAGE_MAX_BYTES: usize = 32 * 1024 * 1024;
 ///
 /// `Display` 就是给用户看的那句话（各插件在它前面再拼自己的语义前缀），
 /// 所以文案是契约的一部分：改它会改变用户可见行为。
+///
+/// 这条契约里还有一条硬规定：**文案绝不带 URL**。插件的地址经常把 token
+/// 放在 query 上（日报就是 `…&format=json&token=…`），而这句话会原样发进群。
+/// 2026-12 线上真的出现过
+/// `日报获取失败：请求失败：error sending request for url (…&token=…)` ——
+/// token 跟着故障提示进了群。所以本文件在**构造**错误时就 [`strip_url`]，
+/// 并且只把中文原因交给用户。
 #[derive(Debug, thiserror::Error)]
 pub enum FetchError {
     /// 传输层失败：连不上、超时、TLS 握手失败等。
-    #[error("请求失败：{0}")]
+    ///
+    /// 内层已摘掉 URL（见 [`strip_url`]），`Display` 只给中文原因。
+    #[error("请求失败：{}", cause_label(.0))]
     Request(reqwest::Error),
     /// 上游返回非 2xx。把上游状态码丢给用户没有意义，只报数字。
     #[error("返回 HTTP {0}")]
     Status(u16),
     /// 响应体读取失败（连接中途断开、gzip 解码失败等）。
-    #[error("读取响应失败：{0}")]
+    ///
+    /// 同样已摘掉 URL；`is_timeout()` 这类判断在调用点照旧可用。
+    #[error("读取响应失败：{}", cause_label(.0))]
     Body(reqwest::Error),
     /// 下载到 0 字节。图片插件必须挡住它，否则会发一张空图。
     #[error("下载内容为空")]
@@ -68,6 +79,39 @@ pub enum FetchError {
     /// 故障，伪装成「下载内容为空」会让人往网络方向查。
     #[error("响应内容无法解析：{0}")]
     Parse(#[from] serde_json::Error),
+}
+
+/// 摘掉 reqwest 错误里附带的 URL。
+///
+/// reqwest 的 `Display` **和 `Debug`** 都会把完整请求地址拼进去
+/// （`error sending request for url (…)`），而 `Debug` 还会出现在日志与
+/// panic 消息里。插件地址常把 token 放在 query 上，所以两者都不能留。
+///
+/// `without_url()` 只清地址、不动 `kind` 与 `source`，因此调用点的
+/// `is_timeout()` / `is_connect()` 判断照旧可用。
+fn strip_url(err: reqwest::Error) -> reqwest::Error {
+    err.without_url()
+}
+
+/// 传输层失败的**中文**原因。
+///
+/// reqwest 自己那句话是英文类别 + URL，摘掉 URL 后只剩
+/// `error sending request`，群里看不懂、日志里也分不清是超时还是连不上。
+/// 判定交给 reqwest，这里只负责措辞。
+fn cause_label(err: &reqwest::Error) -> &'static str {
+    if err.is_timeout() {
+        "超时"
+    } else if err.is_dns() {
+        "域名解析失败"
+    } else if err.is_connect() {
+        "无法连接"
+    } else if err.is_decode() {
+        "响应解码失败"
+    } else if err.is_body() {
+        "响应体传输中断"
+    } else {
+        "传输错误"
+    }
 }
 
 /// 构建插件共享的 HTTP 客户端。
@@ -106,7 +150,7 @@ pub fn build_bulk_client() -> Result<reqwest::Client, reqwest::Error> {
 ///
 /// - [`FetchError::Request`]：请求没发出去或中途失败。
 pub async fn send_raw(req: reqwest::RequestBuilder) -> Result<reqwest::Response, FetchError> {
-    req.send().await.map_err(FetchError::Request)
+    req.send().await.map_err(|err| FetchError::Request(strip_url(err)))
 }
 
 /// 发送请求，并把「传输失败」与「非 2xx」归一成 [`FetchError`]。
@@ -137,7 +181,7 @@ pub async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, Fet
 /// 见 [`send`]，外加 [`FetchError::Body`]（读响应体失败）。
 pub async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, FetchError> {
     let res = send(client.get(url)).await?;
-    res.text().await.map_err(FetchError::Body)
+    res.text().await.map_err(|err| FetchError::Body(strip_url(err)))
 }
 
 /// GET 一个地址并把 JSON 反序列化成 `T`。
@@ -184,7 +228,7 @@ pub async fn fetch_bytes(
     let mut buf: Vec<u8> = Vec::with_capacity(
         usize::try_from(res.content_length().unwrap_or(0).min(limit as u64)).unwrap_or(0),
     );
-    while let Some(chunk) = res.chunk().await.map_err(FetchError::Body)? {
+    while let Some(chunk) = res.chunk().await.map_err(|err| FetchError::Body(strip_url(err)))? {
         let size = buf.len() + chunk.len();
         if size > limit {
             return Err(FetchError::TooLarge { size, limit });
@@ -292,6 +336,72 @@ mod tests {
             .expect_err("连不上必须报错");
         assert!(matches!(err, FetchError::Request(_)), "{err:?}");
         assert!(err.to_string().starts_with("请求失败："), "{err}");
+    }
+
+    /// 传输层失败**绝不能带出 URL** —— 它会被原样发进群。
+    ///
+    /// 2026-12 线上收到的原话就是
+    /// `日报获取失败：请求失败：error sending request for url (…&token=…)`。
+    /// 地址里塞一个「token」，这条盯住 `Display` 与 `Debug` 都不许把它带出来。
+    #[tokio::test]
+    async fn transport_error_never_carries_the_url() {
+        let err = fetch_text(&client(), "http://127.0.0.1:1/api/zaobao?format=json&token=S3CRET")
+            .await
+            .expect_err("连不上必须报错");
+        let text = err.to_string();
+        assert!(!text.contains("S3CRET"), "错误文案不能带 token：{text}");
+        assert!(!text.contains("http"), "错误文案不能带 URL：{text}");
+        assert!(!format!("{err:?}").contains("S3CRET"), "Debug 也不能带 token：{err:?}");
+        // 摘掉 URL 之后不能只剩一句英文：原因要说中文，群里才看得懂。
+        assert!(text.starts_with("请求失败："), "{text}");
+        assert!(text.contains("无法连接"), "连接被拒应当说「无法连接」：{text}");
+    }
+
+    /// 超时与「连不上」要能分开：两者对用户和排障都不是一回事。
+    ///
+    /// 起一个**只 accept、不回话**的服务器，配一个 100ms 的短超时。
+    #[tokio::test]
+    async fn a_timeout_is_reported_as_a_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("绑定回环端口");
+        let addr = listener.local_addr().expect("取本地地址");
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("接受连接");
+            // 什么都不回，握着连接等到测试结束（下面 abort）。
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(socket);
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .expect("构建测试客户端");
+
+        let err = fetch_text(&client, &format!("http://{addr}/api/zaobao?token=S3CRET"))
+            .await
+            .expect_err("不回话必须超时");
+        assert!(matches!(err, FetchError::Request(_)), "{err:?}");
+        let text = err.to_string();
+        assert_eq!(text, "请求失败：超时", "超时文案是契约的一部分：{text}");
+        assert!(!text.contains("S3CRET"), "超时也不能带 token：{text}");
+        server.abort();
+    }
+
+    /// 读 body 中途断开同样不能带 URL，且要归到「读取响应失败」。
+    #[tokio::test]
+    async fn body_error_never_carries_the_url() {
+        // 声明 100 字节、只给 5 字节就断：`text()` 必定报错。
+        let (url, handle) = one_shot(|_| {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort".to_vec()
+        })
+        .await;
+        let err = fetch_text(&client(), &format!("{url}/x?token=S3CRET"))
+            .await
+            .expect_err("正文不完整必须报错");
+        assert!(matches!(err, FetchError::Body(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(text.starts_with("读取响应失败："), "{text}");
+        assert!(!text.contains("S3CRET"), "读取失败也不能带 token：{text}");
+        assert!(!text.contains("http"), "读取失败也不能带 URL：{text}");
+        handle.await.expect("mock 服务器任务不应 panic");
     }
 
     #[tokio::test]

@@ -203,8 +203,14 @@ impl RenderService {
     ///
     /// 模板名与几何都由 `Card` 决定，所以调用方拿不到「选错模板」或
     /// 「高度算错」的机会 —— 这正是这个类型存在的理由。
+    ///
+    /// 倍率**不**直接用服务默认值：`MAX_DIMENSION` 限的是输出像素，
+    /// 长文卡（早报那种 30 行）在 2.0 下会超过它，渲染器会直接报 `BadSize`，
+    /// 整条消息变错误。所以让卡片自己挑放得下的档位（见 `Card::fit_scale`）。
     pub async fn render_card(&self, card: &Card) -> Result<RenderedImage, RenderError> {
-        self.render_template(card.template(), card.to_data()).await
+        let scale = card.fit_scale(self.default_scale);
+        self.render(RenderRequest::new(card.template(), card.to_data()).with_scale(scale))
+            .await
     }
 
     /// 便捷入口：直接渲染 SVG 源码。
@@ -392,6 +398,45 @@ mod tests {
             (card.width * 2, card.height() * 2),
             "渲染尺寸必须与 Card 算出来的几何一致"
         );
+    }
+
+    /// 长文卡（早报那种 30 行）走 `lines.svg`，并且倍率由卡片自己降到 1.5。
+    ///
+    /// 这条钉的是「渲染直接失败」：`MAX_DIMENSION` 限的是输出像素，
+    /// 30 行约 2000 用户坐标，2.0 会变成 4000+ 刚好越界 —— 那种失败在群里
+    /// 表现为「日报发不出来」，日志里只有一句 `BadSize`。
+    #[tokio::test]
+    async fn longform_card_fits_the_hard_limit_with_a_lower_scale() {
+        use crate::svg::MAX_DIMENSION;
+
+        let s = RenderService::new(RenderConfig {
+            workers: 2,
+            timeout: Duration::from_secs(120),
+            cache_capacity: 16,
+            default_scale: 2.0,
+            queue_capacity: 8,
+        });
+        let card = Card::new("每日60秒读懂世界")
+            .subtitle("星期二")
+            .stamp("2026-11-17")
+            .paragraph("字".repeat(33 * 30))
+            .note("【微语】有人记得你的喜好");
+        assert_eq!(card.template(), "lines.svg");
+        assert!(card.height() * 2 > MAX_DIMENSION, "这张卡本来就该放不下 2.0");
+
+        let scale = card.fit_scale(2.0);
+        assert_eq!(scale, 1.5);
+
+        let img = s.render_card(&card).await.unwrap();
+        assert_eq!(
+            (img.width, img.height),
+            (
+                (card.width as f32 * scale).round() as u32,
+                (card.height() as f32 * scale).round() as u32
+            ),
+            "像素尺寸必须正好是几何 × 降下来的倍率"
+        );
+        assert!(img.width <= MAX_DIMENSION && img.height <= MAX_DIMENSION);
     }
 
     #[tokio::test]

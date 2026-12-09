@@ -334,10 +334,7 @@ impl DeltaPlugin {
         }
         let mut card = Card::new(title);
         for row in rows {
-            card = match row {
-                CardRow::Item { label, value } => card.row(label, value),
-                CardRow::Section { label } => card.section(label),
-            };
+            card = card.push(row);
         }
         if let Some(text) = footer {
             card = card.footer(text);
@@ -542,10 +539,7 @@ mod tests {
     fn card_from_rows(title: &str, rows: Vec<CardRow>) -> Card {
         let mut card = Card::new(title);
         for row in rows {
-            card = match row {
-                CardRow::Item { label, value } => card.row(label, value),
-                CardRow::Section { label } => card.section(label),
-            };
+            card = card.push(row);
         }
         card
     }

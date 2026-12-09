@@ -5,6 +5,8 @@ use crate::error::RenderError;
 /// 内置模板（编译期嵌入，保证单二进制自包含）。
 pub const BUILTIN_TEMPLATES: &[(&str, &str)] = &[
     ("card.svg", include_str!("../templates/card.svg")),
+    // 长文卡：段落折行 + 头部横幅 + 注释框，见 `card::CardRow::Paragraph`。
+    ("lines.svg", include_str!("../templates/lines.svg")),
     ("notice.svg", include_str!("../templates/notice.svg")),
     ("sections.svg", include_str!("../templates/sections.svg")),
 ];

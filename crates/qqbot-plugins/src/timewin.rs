@@ -69,11 +69,26 @@ impl Window {
 
 /// 从今天回溯到本周一需要几天。
 ///
-/// 1970-01-01 是**周四**，所以 `(day + 4).rem_euclid(7)` 得到 0=周日 … 6=周六；
+/// 1970-01-01 是**周四**，所以 [`weekday_index`] 得到 0=周日 … 6=周六；
 /// 再折成「距周一几天」：周一 → 0，周日 → 6。
 fn weekday_monday_offset(day: i64) -> i64 {
-    let weekday = (day + 4).rem_euclid(7);
-    (weekday + 6).rem_euclid(7)
+    (weekday_index(day) as i64 + 6).rem_euclid(7)
+}
+
+/// Unix 天数 → 星期下标：0=周日 … 6=周六。
+///
+/// 1970-01-01（第 0 天）是周四，所以先加 4 再取模。
+fn weekday_index(day: i64) -> u32 {
+    ((day + 4).rem_euclid(7)) as u32
+}
+
+/// Unix 天数 → 中文星期名（`周日` … `周六`）。
+///
+/// 上游的早报只给 `date`（`2026-11-19`）不给星期，这类「日期有了、星期没有」
+/// 的地方都从这里取，别在调用点各自 match 一遍。
+pub fn weekday_label(day: i64) -> &'static str {
+    const NAMES: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+    NAMES[weekday_index(day) as usize]
 }
 
 /// 格式化为 `YYYY-MM-DD HH:MM:SS`（按 `offset` 指定的固定时区）。
@@ -207,6 +222,19 @@ mod tests {
         let utc_16 = 20_725 * DAY + 16 * 3600;
         assert_eq!(format_datetime(utc_16, SHANGHAI_OFFSET), "2026-09-30 00:00:00");
         assert_eq!(format_datetime(utc_16, MOSCOW_OFFSET), "2026-09-29 19:00:00");
+    }
+
+    /// 星期名只从「Unix 天数」推，不依赖任何时区库。
+    #[test]
+    fn weekday_labels_match_the_calendar() {
+        // 2026-11-19 是周四；2026-09-29 是周二；2026-10-04 是周日（见上面的用例）。
+        assert_eq!(weekday_label(days_from_civil(2026, 11, 19)), "周四");
+        assert_eq!(weekday_label(days_from_civil(2026, 9, 29)), "周二");
+        assert_eq!(weekday_label(days_from_civil(2026, 10, 4)), "周日");
+        // 一整周逐日不重样，顺序从周一开始。
+        let monday = days_from_civil(2026, 11, 16);
+        let names: Vec<&str> = (0..7).map(|i| weekday_label(monday + i)).collect();
+        assert_eq!(names, ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]);
     }
 
     #[test]

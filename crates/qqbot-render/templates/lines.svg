@@ -1,0 +1,40 @@
+<!-- 长文卡：段落自动折行 + 头部横幅 + 底部注释框（早报那类「一屏读完」的内容）。
+     几何（首行 470、行距 48、页脚余量 40、注释框位置与高度）全部由
+     `card.rs` 算好写进数据里：`lines[].y` 与 `note.lines[].y` 是**基线坐标**，
+     本模板只负责画，不再自己乘行距 —— 两处各算一次是排版错位的经典来源。
+     改这里之前先读 card.rs 里长文卡那一节的常量注释。 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="{{ width }}" height="{{ height }}" viewBox="0 0 {{ width }} {{ height }}">
+  <!-- 纸面：白底 + 细边框（正文密度高，深色底会压字） -->
+  <rect x="1" y="1" width="{{ width - 2 }}" height="{{ height - 2 }}" rx="8" fill="#ffffff" stroke="#1f2937" stroke-width="2"/>
+
+  <!-- 头部横幅：橙色块 + 星期大字。横幅里**只放有数据来源的东西** ——
+       上游没给格言，就不假造一句。 -->
+  <rect x="40" y="40" width="{{ width - 80 }}" height="230" fill="#f0a53e"/>
+  {%- if subtitle %}
+  <text x="{{ width / 2 }}" y="172" text-anchor="middle" font-family="Microsoft YaHei, SimHei, sans-serif" font-size="76" font-weight="bold" fill="#ffffff">{{ subtitle }}</text>
+  {%- endif %}
+
+  <!-- 标题行：主标题（上游 head_title）+ 右侧日期 -->
+  <text x="60" y="390" font-family="Microsoft YaHei, SimHei, sans-serif" font-size="40" font-weight="bold" fill="#c62828">{{ title }}</text>
+  {%- if stamp %}
+  <text x="{{ width - 60 }}" y="390" text-anchor="end" font-family="Microsoft YaHei, SimHei, sans-serif" font-size="26" fill="#374151">{{ stamp }}</text>
+  {%- endif %}
+  <line x1="40" y1="420" x2="{{ width - 40 }}" y2="420" stroke="#d1d5db" stroke-width="2"/>
+
+  <!-- 正文：每个元素是已折好的一行，y 是基线。
+     用 `default([])` 是因为 self-test 会拿同一份通用数据喂所有模板，
+     而那份数据里没有 `lines` —— 空循环画不出东西，但不该让自检整个失败。 -->
+{%- for line in lines | default([]) %}
+  <text x="60" y="{{ line.y }}" font-family="Microsoft YaHei, SimHei, sans-serif" font-size="26" fill="#111827">{{ line.text }}</text>
+{%- endfor %}
+
+  <!-- 底部注释（微语）：灰底框，框高随折行数一起由 card.rs 算好 -->
+{%- if note %}
+  <rect x="40" y="{{ note.top }}" width="{{ width - 80 }}" height="{{ note.height }}" rx="6" fill="#f3f4f6"/>
+{%- for line in note.lines %}
+  <text x="80" y="{{ line.y }}" font-family="Microsoft YaHei, SimHei, sans-serif" font-size="24" fill="#4b5563">{{ line.text }}</text>
+{%- endfor %}
+{%- endif %}
+
+  <text x="{{ width - 40 }}" y="{{ height - 24 }}" text-anchor="end" font-family="Microsoft YaHei, SimHei, sans-serif" font-size="18" fill="#9ca3af">{{ footer | default("qqbot") }}</text>
+</svg>

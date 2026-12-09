@@ -18,7 +18,7 @@ Rust workspace 实现的 QQ 官方 API v2 机器人（群聊 / 单聊，不含�
 | MSRV | **1.88**（edition 2024 要 1.85，rusqlite 0.40.2 要 1.88，取高者） |
 | 结构 | 7 个 crate（`crates/*`）+ 根 package（**lib + bin**，`src/`）—— 装配在 lib 里，e2e 才引用得到 |
 | lint 策略 | `unsafe_code = "deny"`、clippy `correctness = "deny"`，**零警告** |
-| 测试基线 | 551 项，全绿 |
+| 测试基线 | 583 项，全绿 |
 | 运行时依赖 | 无。单静态二进制，不需要 Redis / 外部数据库 / Node / Chromium |
 
 ---
@@ -31,7 +31,7 @@ Rust workspace 实现的 QQ 官方 API v2 机器人（群聊 / 单聊，不含�
 | lint | `cargo clippy --workspace --all-targets` |
 | 测试 | `cargo test --workspace` |
 | release 构建 | `cargo build --release --workspace` |
-| 渲染自检（离线，无需网络与凭据） | `cargo run -- self-test`（逐个渲染**所有**内置模板 + 一张 `Card` + 词云） |
+| 渲染自检（离线，无需网络与凭据） | `cargo run -- self-test`（逐个渲染**所有**内置模板 + 一张 `Card` + 一张长文卡 + 词云，产物在 `target/selftest/`） |
 | 凭据与网关连通性 | `cargo run -- check` |
 | 启动机器人（发布） | `.\deploy.ps1`（见下面「两个运行环境」） |
 | 启动机器人（测试） | `.\dev.ps1` |
@@ -232,6 +232,11 @@ cargo check -p qqbot
   这样升版本只有一处要改，也不会出现版本漂移。
 - **每个成员带 `[lints] workspace = true`**，不要写局部 lint 配置。
 - **错误处理**：库用 `thiserror` 定义类型化错误，组合根（`main.rs` / `config.rs`）用 `anyhow`。
+- **发到群里的错误文案不得包含 URL**：插件的接口地址常把 token 放在 query 上
+  （日报就是 `…&format=json&token=…`），而 `reqwest::Error` 的 `Display` / `Debug`
+  默认带着整条地址。`FetchError` 因此在**构造时**就 `without_url()`，只把中文原因
+  交给用户（见 `qqbot-plugins/src/http.rs`）—— 2026-12 线上把 `token=` 跟着
+  「请求失败」发进过群。新增错误文案时同样不许拼地址。
 - **`qqbot-api` 的 `types` / `event` / `message` / `payload` 模块禁止出现 IO**；
   HTTP 只能写在 `client.rs`。协议类型要能离线单测。
 - **最小化 diff**：不做与任务无关的重命名、重排、格式化。
@@ -261,7 +266,7 @@ cargo check -p qqbot
 | 插件对外 HTTP | `crates/qqbot-plugins/src/http.rs`（**插件唯一的对外 HTTP 入口**：统一 20s 超时与 UA，客户端带 `Accept-Encoding: gzip`——**别关**，alapi 按这个头判爬虫直接回 `code=429`；非 2xx / 空体 / 大小上限 / 传输失败归一成 `FetchError`；调用点只用 `fetch_text` / `fetch_json` / `fetch_bytes` / `send` / `send_raw`（后者**不过**状态码闸门，只给「状态码不重要、只要响应头」的 delta 握手预热用），**不要在插件里自建 `reqwest::Client`，也不要再逐个手写 `User-Agent`**；唯一例外是 `delta` —— kkrb 按 UA 拦，它刻意逐请求覆盖成完整浏览器 UA） |
 | 插件配置 | 各插件自带 `XxxConfig`（如 `DailyConfig`），由 `PluginsConfig` 汇总传入 `register` |
 | 富媒体分片上传 / 秒传缓存 | `crates/qqbot-media/src/uploader.rs` |
-| 渲染服务、模板、词云布局 | `crates/qqbot-render/src/`。**卡片一律走 `Card`**（`card.rs`：几何常量 + 自动选 `card.svg` / `sections.svg`），插件面只有 `Reply::card`；通用的按名渲染 `RenderService::render_template` 留给 self-test 与未来模板。模板在 `templates/`，新增要加进 `BUILTIN_TEMPLATES`。**SVG 模板必须转义**（`&` 不转义会让 XML 解析失败，整张卡片渲染不出来） |
+| 渲染服务、模板、词云布局 | `crates/qqbot-render/src/`。**卡片一律走 `Card`**（`card.rs`：几何常量 + 自动选 `card.svg` / `sections.svg` / `lines.svg`），插件面只有 `Reply::card`；通用的按名渲染 `RenderService::render_template` 留给 self-test 与未来模板。模板在 `templates/`，新增要加进 `BUILTIN_TEMPLATES`。**SVG 模板必须转义**（`&` 不转义会让 XML 解析失败，整张卡片渲染不出来）。长文卡（`lines.svg`：`.paragraph()` 自动折行 + `.note()` 灰底框）的 y 坐标由 `card.rs` 算好写进数据（`lines[].y` / `note.lines[].y`），**模板不重算几何**；折行用字宽估算（`wrap_text`，中文 1.0 / ASCII 0.55），因为高度要能在测试里断言，真实字宽会让同一份数据在不同机器上折出不同行数。`MAX_DIMENSION = 4096` 限的是**输出像素**，长文卡倍率由 `Card::fit_scale` 在 `2.0 / 1.5 / 1.0` 三档里自适应（30 行早报在 2.0 下会 `BadSize`） |
 | 存储 schema / 读写线程 / 保留期 | `crates/qqbot-store/src/` |
 | 配置项与环境变量 | `src/config.rs`（新增键要同步 `config.example.toml`） |
 | 装配（服务栈：存储 / 资源库 / 插件 / 分发器） | `src/assembly.rs`。产品（`assemble`）与 e2e（`assemble_with`）**共用这一份** —— 不要再在别处拼一遍装配 |

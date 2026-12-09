@@ -99,22 +99,18 @@ mod tests {
         ApiError::Business { code, message: String::new(), trace_id: None }
     }
 
+    /// 提示文案与「是否可重试」是两件事：同一个错误码可以既有提示又不可重试。
     #[test]
-    fn known_codes_have_actionable_hints() {
+    fn hints_and_retry_classes_match_the_doc() {
         // 真机联调最可能撞上的两个：权限未申请、被动窗口过期
         assert!(biz(11253).hint().unwrap().contains("开放平台"));
         assert!(biz(40034005).hint().unwrap().contains("主动消息"));
         assert!(biz(850031).hint().unwrap().contains("大小限制"));
-    }
 
-    #[test]
-    fn unknown_code_has_no_hint() {
+        // 表里没有的码与非业务错误都没有提示。
         assert!(biz(999999).hint().is_none());
         assert!(ApiError::RateLimited.hint().is_none());
-    }
 
-    #[test]
-    fn retry_classification_is_not_confused_by_hints() {
         // 11253 是权限问题，不该被判为可重试
         assert!(!biz(11253).is_retryable());
         assert!(biz(11281).is_retryable());

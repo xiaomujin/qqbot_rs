@@ -145,6 +145,10 @@ mod tests {
         assert_eq!(p.s, Some(42));
         assert_eq!(p.t.as_deref(), Some("C2C_MESSAGE_CREATE"));
         assert!(p.raw_d().unwrap().contains("\"content\":\"hi\""));
+
+        // 未定义的操作码不能被当成「解析失败」：网关会先推它，再解释含义。
+        let p: RawPayload = serde_json::from_str(r#"{"op":99}"#).unwrap();
+        assert_eq!(p.op, OpCode::Unknown(99));
     }
 
     #[test]
@@ -152,11 +156,5 @@ mod tests {
         let p: Payload<i64> = Payload::new(OpCode::Heartbeat, Some(251));
         let s = serde_json::to_string(&p).unwrap();
         assert_eq!(s, r#"{"op":1,"d":251}"#);
-    }
-
-    #[test]
-    fn unknown_opcode_roundtrips() {
-        let p: RawPayload = serde_json::from_str(r#"{"op":99}"#).unwrap();
-        assert_eq!(p.op, OpCode::Unknown(99));
     }
 }

@@ -240,14 +240,19 @@ mod tests {
         assert_eq!(urlencode_path("/student_rank/爱丽丝.png"), "/student_rank/%E7%88%B1%E4%B8%BD%E4%B8%9D.png");
     }
 
+    /// 响应反序列化：命中项给出名字 / 类型 / 内容，缺省的 `data` 退成空表。
     #[test]
-    fn parses_a_hit() {
+    fn parses_responses_and_their_defaults() {
         let raw = r#"{"code":200,"message":"OK","data":[{"name":"爱丽丝","type":"file","content":"/student_rank/爱丽丝.png"}]}"#;
         let parsed: BaResponse = serde_json::from_str(raw).unwrap();
         assert_eq!(parsed.code, 200);
         assert_eq!(parsed.data.len(), 1);
         assert_eq!(parsed.data[0].kind, "file");
         assert_eq!(parsed.data[0].content, "/student_rank/爱丽丝.png");
+
+        let parsed: BaResponse = serde_json::from_str(r#"{"code":500}"#).unwrap();
+        assert_eq!(parsed.code, 500);
+        assert!(parsed.data.is_empty());
     }
 
     #[test]
@@ -258,12 +263,5 @@ mod tests {
         let text = format_candidates(&parsed.data);
         assert!(text.starts_with("是想问什么呢："), "{text}");
         assert!(text.contains("汉堡") && text.contains("水汉堡"), "{text}");
-    }
-
-    #[test]
-    fn missing_optional_fields_do_not_break_parsing() {
-        let parsed: BaResponse = serde_json::from_str(r#"{"code":500}"#).unwrap();
-        assert_eq!(parsed.code, 500);
-        assert!(parsed.data.is_empty());
     }
 }

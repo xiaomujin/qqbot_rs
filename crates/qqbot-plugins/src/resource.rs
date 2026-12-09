@@ -881,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn render_list_shows_aliases_and_description() {
+    fn render_list_shows_rows_and_marks_empty_sections() {
         let items = vec![resource(1, "地图", Some("塔科夫 · 海关"))];
         let mut aliases = HashMap::new();
         aliases.insert(1, vec!["地图".to_string(), "海关".to_string()]);
@@ -889,10 +889,7 @@ mod tests {
         assert!(out.contains("地图"), "{out}");
         assert!(out.contains("别名：海关"), "别名应展示且不含主名：{out}");
         assert!(out.contains("塔科夫 · 海关"), "说明应展示：{out}");
-    }
 
-    #[test]
-    fn render_list_marks_empty_sections() {
         let out = render_list(&[("系统资源", Vec::new())], &HashMap::new());
         assert!(out.contains("暂无"), "{out}");
     }
@@ -902,10 +899,7 @@ mod tests {
         // 这条断言把 RESERVED 与命令分发绑在一起：
         // 以后加命令却忘了加进 RESERVED，资源关键词就能顶掉它。
         for cmd in RESERVED {
-            assert!(
-                !cmd.is_empty() && cmd.chars().count() > 0,
-                "保留词不能为空"
-            );
+            assert!(!cmd.is_empty(), "保留词不能为空");
         }
         assert!(RESERVED.contains(&"资源列表"));
         assert!(RESERVED.contains(&"系统控制者"));

@@ -61,12 +61,16 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// 数据里的 `&` 必须转义成 `&amp;`，否则 XML 解析直接失败 ——
+    /// 数据里的 `&` 必须转义成 `&amp;`、`<` 转义成 `&lt;`，否则 XML 解析直接失败 ——
     /// 症状是**整张卡片渲染不出来**，而错误只说 `malformed entity reference`。
+    ///
+    /// 这条测试**曾经断言「SVG 不做转义」**，那是错的：番剧名 `柔光魔女 & 公司`
+    /// 就足以让整张卡渲染失败。保留全部三种模板的断言，是为了说明为什么改了行为。
     #[test]
     fn ampersands_are_escaped_so_the_svg_stays_valid() {
         let e = TemplateEngine::new();
-        let svg = e
+
+        let card = e
             .render(
                 "card.svg",
                 &json!({
@@ -77,16 +81,20 @@ mod tests {
                 }),
             )
             .unwrap();
-        assert!(svg.contains("A &amp; B"), "{svg}");
-        assert!(svg.contains("柔光魔女 &amp; 公司"), "{svg}");
-        assert!(!svg.contains("A & B"), "不该留下裸 &：{svg}");
-    }
+        assert!(card.contains("A &amp; B"), "{card}");
+        assert!(card.contains("柔光魔女 &amp; 公司"), "{card}");
+        assert!(!card.contains("A & B"), "不该留下裸 &：{card}");
 
-    /// 转义同时挡住了标签注入：数据里的 `<` 不能变成真的标签。
-    #[test]
-    fn angle_brackets_in_data_cannot_inject_markup() {
-        let e = TemplateEngine::new();
-        let svg = e
+        // 通知模板（`notice.svg`）同时转义 `&` 与 `<`。
+        let notice = e
+            .render("notice.svg", &json!({ "title": "A&B", "body": "x<y", "width": 400, "height": 200 }))
+            .unwrap();
+        assert!(notice.contains("A&amp;B"), "{notice}");
+        assert!(notice.contains("x&lt;y"), "{notice}");
+        assert!(!notice.contains("A&B"), "裸 & 会让 XML 解析失败: {notice}");
+
+        // 转义同时挡住了标签注入：数据里的 `<` 不能变成真的标签。
+        let injected = e
             .render(
                 "card.svg",
                 &json!({
@@ -97,7 +105,26 @@ mod tests {
                 }),
             )
             .unwrap();
-        assert!(!svg.contains("<script>"), "数据不能注入标签: {svg}");
+        assert!(!injected.contains("<script>"), "数据不能注入标签: {injected}");
+
+        // 分段卡片同样必须转义 —— 数据来自第三方接口，里面出现 `&` 完全可能。
+        let sections = e
+            .render(
+                "sections.svg",
+                &json!({
+                    "title": "三角洲",
+                    "rows": [
+                        { "section": true, "label": "密码门" },
+                        { "label": "零号大坝", "value": "05&33" },
+                    ],
+                    "width": 1000,
+                    "height": 300,
+                }),
+            )
+            .unwrap();
+        assert!(sections.contains("密码门"));
+        assert!(sections.contains("05&amp;33"), "分段卡片也要转义: {sections}");
+        assert!(!sections.contains("05&33"), "裸 & 会让 XML 解析失败: {sections}");
     }
 
     #[test]
@@ -117,43 +144,6 @@ mod tests {
         assert!(svg.contains("签到"));
         assert!(svg.contains("小明"));
         assert!(svg.starts_with("<svg"));
-    }
-
-    /// 这条测试**曾经断言「SVG 不做转义」**，那是错的：
-    /// 不转义的 `&` 会让 SVG 解析直接失败，整张卡片渲染不出来。
-    /// 保留在这里是为了说明为什么改了行为，而不是删掉了事。
-    #[test]
-    fn ampersand_and_angle_brackets_are_escaped_in_svg() {
-        let e = TemplateEngine::new();
-        let svg = e
-            .render("notice.svg", &json!({ "title": "A&B", "body": "x<y", "width": 400, "height": 200 }))
-            .unwrap();
-        assert!(svg.contains("A&amp;B"), "{svg}");
-        assert!(svg.contains("x&lt;y"), "{svg}");
-        assert!(!svg.contains("A&B"), "裸 & 会让 XML 解析失败: {svg}");
-    }
-
-    /// 分段卡片同样必须转义 —— 数据来自第三方接口，里面出现 `&` 完全可能。
-    #[test]
-    fn sections_template_escapes_and_marks_sections() {
-        let e = TemplateEngine::new();
-        let svg = e
-            .render(
-                "sections.svg",
-                &json!({
-                    "title": "三角洲",
-                    "rows": [
-                        { "section": true, "label": "密码门" },
-                        { "label": "零号大坝", "value": "05&33" },
-                    ],
-                    "width": 1000,
-                    "height": 300,
-                }),
-            )
-            .unwrap();
-        assert!(svg.contains("密码门"));
-        assert!(svg.contains("05&amp;33"), "分段卡片也要转义: {svg}");
-        assert!(!svg.contains("05&33"), "裸 & 会让 XML 解析失败: {svg}");
     }
 
     /// 缺 `section` 字段时按普通行渲染 —— MiniJinja 里未定义的键是假值。

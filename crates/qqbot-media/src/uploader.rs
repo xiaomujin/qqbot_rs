@@ -345,31 +345,26 @@ mod tests {
         }
     }
 
+    /// MD5 / SHA1 与公认向量逐字节一致；秒传用的 MD5 只取前 `MD5_10M_LEN` 字节。
     #[test]
-    fn md5_matches_known_vectors() {
+    fn hash_helpers_match_known_vectors() {
         assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
-    }
-
-    #[test]
-    fn sha1_matches_known_vectors() {
         assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
         assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
-    }
 
-    #[test]
-    fn md5_10m_uses_first_10002432_bytes() {
+        assert_eq!(MD5_10M_LEN, 10_002_432);
         let mut data = vec![b'a'; MD5_10M_LEN + 100];
         data[MD5_10M_LEN] = b'b'; // 超出部分不应影响结果
         let full = md5_hex(&data);
         let head = md5_hex(&data[..MD5_10M_LEN]);
-        assert_ne!(full, head);
-        assert_eq!(head, md5_hex(&data[..MD5_10M_LEN]));
-        assert_eq!(MD5_10M_LEN, 10_002_432);
+        assert_ne!(full, head, "第 10002433 字节起的差异，前缀窗口里看不到");
     }
 
+    /// 分片步长按服务端给的 `block_size` 排布，服务端没给就用全局块大小；
+    /// 计划覆盖不到整份文件时必须报错，不能悄悄少传一段。
     #[test]
-    fn plan_chunks_covers_whole_file() {
+    fn plan_chunks_covers_whole_file_with_or_without_block_size() {
         let parts = vec![
             part(0, Some("5"), "u0"),
             part(1, Some("5"), "u1"),
@@ -381,6 +376,19 @@ mod tests {
         assert_eq!((steps[1].start, steps[1].end), (5, 10));
         assert_eq!((steps[2].start, steps[2].end), (10, 12)); // 最后一片截断
         assert_eq!(steps[2].url.as_deref(), Some("u2"));
+
+        // 服务端没下发 block_size → 退回全局块大小。
+        let parts = vec![part(0, None, "u0"), part(1, None, "u1")];
+        let steps = plan_chunks(&parts, 4, 8).unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!((steps[0].start, steps[0].end), (0, 4));
+        assert_eq!((steps[1].start, steps[1].end), (4, 8));
+
+        let parts = vec![part(0, Some("5"), "u0")];
+        assert!(matches!(
+            plan_chunks(&parts, 5, 12),
+            Err(MediaError::PartMismatch { total: 12, planned: 5 })
+        ));
     }
 
     /// 回归：服务端下发的 `block_size` 是不可信输入。
@@ -394,24 +402,6 @@ mod tests {
         ];
         let steps = plan_chunks(&parts, 5, 12).expect("不应 panic，也不应失败");
         assert_eq!((steps[1].start, steps[1].end), (5, 12), "超大 size 应被夹到文件末尾");
-    }
-
-    #[test]
-    fn plan_chunks_falls_back_to_global_block_size() {
-        let parts = vec![part(0, None, "u0"), part(1, None, "u1")];
-        let steps = plan_chunks(&parts, 4, 8).unwrap();
-        assert_eq!(steps.len(), 2);
-        assert_eq!((steps[0].start, steps[0].end), (0, 4));
-        assert_eq!((steps[1].start, steps[1].end), (4, 8));
-    }
-
-    #[test]
-    fn plan_chunks_detects_incomplete_plan() {
-        let parts = vec![part(0, Some("5"), "u0")];
-        assert!(matches!(
-            plan_chunks(&parts, 5, 12),
-            Err(MediaError::PartMismatch { total: 12, planned: 5 })
-        ));
     }
 
     #[test]

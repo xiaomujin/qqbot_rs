@@ -328,26 +328,18 @@ mod tests {
         handle.await.expect("mock 服务器任务不应 panic");
     }
 
-    #[tokio::test]
-    async fn transport_failure_is_a_request_error() {
-        // 1 号端口不会有服务在听，连接会被立刻拒绝 —— 不依赖外网也能稳定复现。
-        let err = fetch_text(&client(), "http://127.0.0.1:1")
-            .await
-            .expect_err("连不上必须报错");
-        assert!(matches!(err, FetchError::Request(_)), "{err:?}");
-        assert!(err.to_string().starts_with("请求失败："), "{err}");
-    }
-
-    /// 传输层失败**绝不能带出 URL** —— 它会被原样发进群。
+    /// 传输层失败归到「请求失败」，且**绝不能带出 URL** —— 它会被原样发进群。
     ///
+    /// 1 号端口不会有服务在听，连接会被立刻拒绝 —— 不依赖外网也能稳定复现。
     /// 2026-12 线上收到的原话就是
     /// `日报获取失败：请求失败：error sending request for url (…&token=…)`。
     /// 地址里塞一个「token」，这条盯住 `Display` 与 `Debug` 都不许把它带出来。
     #[tokio::test]
-    async fn transport_error_never_carries_the_url() {
+    async fn transport_failure_is_a_request_error_without_its_url() {
         let err = fetch_text(&client(), "http://127.0.0.1:1/api/zaobao?format=json&token=S3CRET")
             .await
             .expect_err("连不上必须报错");
+        assert!(matches!(err, FetchError::Request(_)), "{err:?}");
         let text = err.to_string();
         assert!(!text.contains("S3CRET"), "错误文案不能带 token：{text}");
         assert!(!text.contains("http"), "错误文案不能带 URL：{text}");
@@ -447,16 +439,14 @@ mod tests {
         handle.await.expect("mock 服务器任务不应 panic");
     }
 
+    /// 三种读取方式的 happy path：正文原样回来、JSON 能反序列化、等上限的字节放行。
     #[tokio::test]
-    async fn text_body_comes_back_verbatim() {
+    async fn bodies_come_back_intact() {
         let (url, handle) = serve("200 OK", "更新于 2026-09-29").await;
         let body = fetch_text(&client(), &url).await.expect("应当读到正文");
         assert_eq!(body, "更新于 2026-09-29");
         handle.await.expect("mock 服务器任务不应 panic");
-    }
 
-    #[tokio::test]
-    async fn json_body_deserializes() {
         #[derive(Debug, Deserialize, PartialEq)]
         struct Payload {
             code: i64,
@@ -466,6 +456,11 @@ mod tests {
         let (url, handle) = serve("200 OK", r#"{"code":200,"name":"爱丽丝"}"#).await;
         let parsed: Payload = fetch_json(&client(), &url).await.expect("应当反序列化成功");
         assert_eq!(parsed, Payload { code: 200, name: "爱丽丝".to_string() });
+        handle.await.expect("mock 服务器任务不应 panic");
+
+        let (url, handle) = serve("200 OK", "abcd").await;
+        let bytes = fetch_bytes(&client(), &url, 4).await.expect("等于上限应当放行");
+        assert_eq!(bytes, b"abcd");
         handle.await.expect("mock 服务器任务不应 panic");
     }
 
@@ -482,14 +477,6 @@ mod tests {
         let err = fetch_json::<Payload>(&client(), &url).await.expect_err("缺字段必须报错");
         assert!(matches!(err, FetchError::Parse(_)), "{err:?}");
         assert!(err.to_string().starts_with("响应内容无法解析："), "{err}");
-        handle.await.expect("mock 服务器任务不应 panic");
-    }
-
-    #[tokio::test]
-    async fn bytes_under_limit_come_back() {
-        let (url, handle) = serve("200 OK", "abcd").await;
-        let bytes = fetch_bytes(&client(), &url, 4).await.expect("等于上限应当放行");
-        assert_eq!(bytes, b"abcd");
         handle.await.expect("mock 服务器任务不应 panic");
     }
 

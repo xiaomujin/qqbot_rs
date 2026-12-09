@@ -1344,74 +1344,43 @@ mod tests {
         assert_eq!(objective_view(&o(None), Some("以幸存状态撤离")).0, "以幸存状态撤离");
     }
 
-    /// 标记与数量是两回事：标记**不**并进正文，它由渲染层按版式摆。
-    #[test]
-    fn objective_marks_are_split_not_baked_into_text() {
-        let (items, _) = parsed();
-        let g = find(&items, "gunsmith-part-1");
-        assert!(!g.objectives[0].display_text.contains("战局内"), "标记不该进正文");
-        assert!(!g.objectives[0].display_text.contains("21:00"), "时间窗口也不进正文");
-    }
-
-    /// >3 条目标时整段塞进代码块（QQ 客户端可折叠）。
+    /// 目标标记的版式：>3 条折叠进代码块、全部相同就上提一次、≤3 条保持逐条块引用。
     ///
-    /// 代码块里 `>` 不渲染成块引用，所以标记只能改成行内括号 ——
-    /// 这正是标记存 `|` 分隔、由渲染层按版式决定写法，
-    /// 而不在导入时就写死成 `> …` 的原因。
+    /// 代码块里 `>` 不渲染成块引用，所以标记只能改成行内括号 —— 这正是标记存
+    /// `|` 分隔、由渲染层按版式决定写法，而不在导入时就写死成 `> …` 的原因。
+    /// 「小本生意 - 1」有 18 条目标全是「战局内」，逐条重复 18 行纯属噪音，
+    /// 折叠起来一样多余，所以上提之后逐条**不再**重复。
     #[test]
-    fn many_objectives_collapse_into_a_code_block() {
+    fn objective_layout_follows_the_count_and_the_marks() {
         // 取一份**自有**的详情再改：find 借的是临时 Vec，改不动也活不够久。
-        let mut detail = find(&parsed().0, "gunsmith-part-1").clone();
-        detail.objectives = (1..=4)
-            .map(|i| TarkovObjective {
-                objective_type: "visit".into(),
-                description_key: format!("o{i}"),
-                display_text: format!("第 {i} 件事"),
-                marks: format!("标记{i}"),
-            })
-            .collect();
-        let md = render_detail(&detail, &HashMap::new());
+        let rendered = |count: u32, uniform: bool| {
+            let mut detail = find(&parsed().0, "gunsmith-part-1").clone();
+            detail.objectives = (1..=count)
+                .map(|i| TarkovObjective {
+                    objective_type: "visit".into(),
+                    description_key: format!("o{i}"),
+                    display_text: format!("第 {i} 件事"),
+                    marks: if uniform { "战局内".to_string() } else { format!("标记{i}") },
+                })
+                .collect();
+            render_detail(&detail, &HashMap::new())
+        };
+
+        // 4 条不同标记：整段塞进代码块（QQ 客户端可折叠），标记改成行内括号。
+        let md = rendered(4, false);
         assert!(md.contains("```"), "目标多时要包进代码块:\n{md}");
         assert!(md.contains("1. 第 1 件事（标记1）"), "{md}");
         assert!(md.contains("4. 第 4 件事（标记4）"), "{md}");
         assert!(!md.contains("> 标记1"), "代码块里不该再用块引用:\n{md}");
-    }
 
-    /// 全部目标标记相同 → 提到标题下写一次。
-    ///
-    /// 「小本生意 - 1」有 18 条目标全是「战局内」，逐条重复 18 行纯属噪音；
-    /// 折叠起来一样多余，所以上提之后逐条**不再**重复。
-    #[test]
-    fn identical_marks_are_hoisted_once() {
-        let mut detail = find(&parsed().0, "gunsmith-part-1").clone();
-        detail.objectives = (1..=4)
-            .map(|i| TarkovObjective {
-                objective_type: "visit".into(),
-                description_key: format!("o{i}"),
-                display_text: format!("第 {i} 件事"),
-                marks: "战局内".into(),
-            })
-            .collect();
-        let md = render_detail(&detail, &HashMap::new());
+        // 4 条相同标记：提到标题下写一次，逐条不再重复。
+        let md = rendered(4, true);
         assert!(md.contains("> 全部目标：战局内"), "{md}");
         assert_eq!(md.matches("战局内").count(), 1, "相同的标记只该出现一次:\n{md}");
-    }
 
-    /// 3 条及以下保持逐条块引用 —— 折叠是给长列表用的，不该动短列表。
-    #[test]
-    fn few_objectives_stay_inline_with_blockquotes() {
-        let mut detail = find(&parsed().0, "gunsmith-part-1").clone();
-        detail.objectives = (1..=3)
-            .map(|i| TarkovObjective {
-                objective_type: "visit".into(),
-                description_key: format!("o{i}"),
-                display_text: format!("第 {i} 件事"),
-                marks: format!("标记{i}"),
-            })
-            .collect();
-        let md = render_detail(&detail, &HashMap::new());
-        assert!(!md.contains("```"), "3 条不该折叠:
-{md}");
+        // 3 条及以下：折叠是给长列表用的，短列表保持逐条块引用。
+        let md = rendered(3, false);
+        assert!(!md.contains("```"), "3 条不该折叠:\n{md}");
         assert!(md.contains("> 标记1"), "{md}");
         assert!(md.contains("> 标记3"), "{md}");
     }

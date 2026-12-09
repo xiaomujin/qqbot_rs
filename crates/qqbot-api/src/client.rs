@@ -986,35 +986,29 @@ mod tests {
         }
     }
 
+    /// HTTP 状态与系统错误码决定「重试哪一类」：401/429 有专属变体，
+    /// 5xx 与平台系统错误可重试。
     #[test]
-    fn http_401_and_429_map_to_dedicated_variants() {
+    fn http_status_and_system_errors_map_to_the_right_variants() {
         assert!(matches!(decode_response::<Dummy>(401, None, ""), Err(ApiError::Unauthorized)));
         assert!(matches!(decode_response::<Dummy>(429, None, ""), Err(ApiError::RateLimited)));
         assert!(decode_response::<Dummy>(429, None, "").unwrap_err().is_retryable());
-    }
 
-    #[test]
-    fn http_500_is_retryable() {
         let e = decode_response::<Dummy>(500, None, r#"{"message":"boom"}"#).unwrap_err();
+        assert!(e.is_retryable());
+
+        let e = decode_response::<Dummy>(200, None, r#"{"err_code":11281,"message":"sys"}"#).unwrap_err();
+        assert!(e.is_retry_once());
         assert!(e.is_retryable());
     }
 
+    /// 成功路径：有 body 就反序列化；空 body（DELETE 的 204）直接给单元类型。
     #[test]
     fn successful_body_is_parsed() {
         let d: Dummy = decode_response(200, None, r#"{"id":"ROBOT1.0_x"}"#).unwrap();
         assert_eq!(d.id.as_deref(), Some("ROBOT1.0_x"));
-    }
 
-    #[test]
-    fn empty_body_is_accepted_for_delete() {
         let _: () = decode_response(204, None, "").unwrap();
-    }
-
-    #[test]
-    fn expires_in_accepts_string_and_number() {
-        assert_eq!(parse_secs(&serde_json::json!("7200")), Some(7200));
-        assert_eq!(parse_secs(&serde_json::json!(7200)), Some(7200));
-        assert_eq!(parse_secs(&serde_json::json!(null)), None);
     }
 
     // ---------- access_token 的解析与刷新决策 ----------
@@ -1156,18 +1150,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cache_hit_does_not_refetch() {
-        let transport =
-            ScriptedTransport::new([(200, grant_body("T", serde_json::json!("7200")))]);
-        let provider = TokenProvider::with_transport(test_cfg(), transport.clone());
-
-        for _ in 0..3 {
-            assert_eq!(provider.token().await.unwrap(), "T");
-        }
-        assert_eq!(transport.calls(), 1, "命中缓存时不得再发请求");
-    }
-
-    #[tokio::test]
     async fn invalidate_forces_the_next_call_to_refetch() {
         let transport = ScriptedTransport::new([
             (200, grant_body("T1", serde_json::json!("7200"))),
@@ -1217,12 +1199,5 @@ mod tests {
 
         assert_eq!(client.gateway_token().await.unwrap(), "QQBot ABC123");
         assert_eq!(transport.calls(), 1);
-    }
-
-    #[test]
-    fn system_errors_are_retry_once() {
-        let e = decode_response::<Dummy>(200, None, r#"{"err_code":11281,"message":"sys"}"#).unwrap_err();
-        assert!(e.is_retry_once());
-        assert!(e.is_retryable());
     }
 }

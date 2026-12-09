@@ -103,11 +103,8 @@ mod tests {
         assert_eq!((img.width, img.height), (100, 50));
         // PNG 魔数
         assert_eq!(&img.png[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
-    }
 
-    #[test]
-    fn scale_doubles_output_size() {
-        let r = SvgRenderer::new();
+        // 倍率直接乘在输出像素上（2.0 = 高清）。
         let img = r.render_png(SIMPLE, 2.0).unwrap();
         assert_eq!((img.width, img.height), (200, 100));
     }

@@ -187,18 +187,19 @@ mod tests {
         serde_json::from_str::<Box<RawValue>>(s).unwrap()
     }
 
+    /// 三个消息事件共用 `MessageEvent`，差别只在有没有 `group_openid`。
     #[test]
-    fn parses_c2c_message_event() {
+    fn parses_message_events() {
         let d = raw(r#"{"id":"M1","author":{"user_openid":"U1"},"content":"hi"}"#);
         let ev = Event::parse(Some("C2C_MESSAGE_CREATE"), Some(&d), None).unwrap().unwrap();
         assert_eq!(ev.name(), "C2C_MESSAGE_CREATE");
-        assert_eq!(ev.as_message().unwrap().trimmed(), "hi");
-    }
+        let msg = ev.as_message().unwrap();
+        assert!(!msg.is_group());
+        assert_eq!(msg.trimmed(), "hi");
 
-    #[test]
-    fn parses_group_at_message_event() {
         let d = raw(r#"{"id":"M2","author":{"member_openid":"MB1"},"content":"签到","group_openid":"G1"}"#);
         let ev = Event::parse(Some("GROUP_AT_MESSAGE_CREATE"), Some(&d), None).unwrap().unwrap();
+        assert_eq!(ev.name(), "GROUP_AT_MESSAGE_CREATE");
         assert!(ev.as_message().unwrap().is_group());
     }
 
@@ -209,15 +210,14 @@ mod tests {
         assert_eq!(ev.name(), "RESUMED");
     }
 
+    /// 不认识的事件名、以及形状对不上的通知，都必须原样保留 —— 网关会推新事件，
+    /// 这里不能因为它没被声明过就整个 parse 失败。
     #[test]
-    fn unknown_event_is_preserved_not_failed() {
+    fn unknown_events_and_shapes_are_preserved_not_failed() {
         let d = raw(r#"{"whatever":1}"#);
         let ev = Event::parse(Some("SOME_FUTURE_EVENT"), Some(&d), None).unwrap().unwrap();
         assert_eq!(ev.name(), "SOME_FUTURE_EVENT");
-    }
 
-    #[test]
-    fn notice_with_unexpected_shape_still_parses() {
         let d = raw(r#"{"unknown_field":true}"#);
         let ev = Event::parse(Some("GROUP_MSG_RECEIVE"), Some(&d), None).unwrap().unwrap();
         match ev {
@@ -232,9 +232,10 @@ mod tests {
         assert!(Event::parse(Some("READY"), None, None).unwrap().is_none());
     }
 
-    /// 事件类被动回复的凭据来自 payload **外层** 的 id，必须被保留。
+    /// 事件类被动回复的凭据来自 payload **外层** 的 id，通知与按钮回调都必须保留它；
+    /// 外层没有 id 时是 `None`，不是解析错误。
     #[test]
-    fn notice_keeps_outer_event_id() {
+    fn outer_event_id_is_kept_on_notices_and_interactions() {
         let d = raw(r#"{"group_openid":"G1","op_member_openid":"U1"}"#);
         let ev = Event::parse(Some("GROUP_ADD_ROBOT"), Some(&d), Some("EVENT-123"))
             .unwrap()
@@ -246,11 +247,7 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
-    }
 
-    /// 按钮回调的被动回复凭证同样来自 payload 外层 id，必须被保留。
-    #[test]
-    fn interaction_keeps_outer_event_id() {
         let d = raw(
             r#"{"id":"I1","interaction_type":1,"chat_type":1,"group_openid":"G1","data":{"button_data":"task:x:page:2"}}"#,
         );
@@ -265,12 +262,19 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+
+        let d = raw(r#"{"group_openid":"G1"}"#);
+        let ev = Event::parse(Some("GROUP_ADD_ROBOT"), Some(&d), None).unwrap().unwrap();
+        match ev {
+            Event::GroupAddRobot(notice) => assert!(notice.event_id.is_none()),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     /// 回归：线上实测某些事件把 timestamp 下发成 Unix 时间戳整数，
-    /// 严格按 String 解析会导致网关断连。
+    /// 严格按 String 解析会导致网关断连；字符串形态同样必须照旧可用。
     #[test]
-    fn integer_timestamp_is_accepted() {
+    fn timestamps_are_accepted_as_integer_or_string() {
         let d = raw(
             r#"{"id":"M1","author":{"user_openid":"U1"},"content":"hi","timestamp":1790645533}"#,
         );
@@ -282,10 +286,7 @@ mod tests {
             Some("1790645533"),
             "整数时间戳应被转成字符串而不是解析失败"
         );
-    }
 
-    #[test]
-    fn string_timestamp_still_works() {
         let d = raw(
             r#"{"id":"M1","author":{"user_openid":"U1"},"timestamp":"2026-07-21T10:30:00+08:00"}"#,
         );
@@ -294,15 +295,5 @@ mod tests {
             ev.as_message().unwrap().timestamp.as_deref(),
             Some("2026-07-21T10:30:00+08:00")
         );
-    }
-
-    #[test]
-    fn missing_outer_event_id_is_none_not_error() {
-        let d = raw(r#"{"group_openid":"G1"}"#);
-        let ev = Event::parse(Some("GROUP_ADD_ROBOT"), Some(&d), None).unwrap().unwrap();
-        match ev {
-            Event::GroupAddRobot(notice) => assert!(notice.event_id.is_none()),
-            other => panic!("unexpected: {other:?}"),
-        }
     }
 }

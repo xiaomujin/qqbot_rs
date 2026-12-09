@@ -364,8 +364,9 @@ impl Router {
 mod tests {
     use super::*;
 
+    /// 匹配器与作用域的语义（与协议文档里的指令写法一致）。
     #[test]
-    fn matchers_behave_as_documented() {
+    fn matchers_and_scopes_behave_as_documented() {
         assert!(Matcher::Any.matches("任意内容"));
         assert!(Matcher::Exact("签到".into()).matches("签到"));
         assert!(!Matcher::Exact("签到".into()).matches("签到 2"));
@@ -375,10 +376,7 @@ mod tests {
         assert!(Matcher::Command("帮助".into()).matches("帮助"));
         assert!(!Matcher::Command("帮助".into()).matches("帮助我"));
         assert!(Matcher::Regex(Regex::new(r"^1[3-9]\d{9}$").unwrap()).matches("13800138000"));
-    }
 
-    #[test]
-    fn scope_filters_by_chat_type() {
         assert!(Scope::Any.accepts(true));
         assert!(Scope::Any.accepts(false));
         assert!(Scope::Group.accepts(true));
@@ -403,25 +401,21 @@ mod tests {
         assert_eq!(info[0].display.as_deref(), Some(".r 数字"));
     }
 
+    /// 路由表按「优先级 → 注册顺序」排序，并够拼出命令表（名称 / matcher / 作用域文案）。
     #[test]
-    fn rules_are_ordered_by_priority_then_insertion() {
+    fn routes_are_ordered_and_describable_for_help() {
         let mut r = Router::new();
         r.on(Scope::Any, Matcher::Exact("a".into()), 0, noop("low"));
         r.on(Scope::Any, Matcher::Exact("b".into()), 10, noop("high"));
         r.on(Scope::Any, Matcher::Exact("c".into()), 10, noop("high2"));
-
-        let names: Vec<String> = r.routes().into_iter().map(|x| x.name).collect();
-        assert_eq!(names, vec!["high", "high2", "low"]);
-    }
-
-    #[test]
-    fn routes_are_describable_for_help() {
-        let mut r = Router::new();
         r.on_group(Matcher::Exact("签到".into()), noop("签到"));
+
         let info = r.routes();
-        assert_eq!(info.len(), 1);
-        assert_eq!(info[0].name, "签到");
-        assert_eq!(info[0].matcher, "签到");
-        assert_eq!(info[0].scope.label(), "群聊");
+        let names: Vec<String> = info.iter().map(|x| x.name.clone()).collect();
+        assert_eq!(&names[..3], ["high", "high2", "low"], "高优先级在前，同级按注册顺序");
+
+        let sign = info.iter().find(|x| x.name == "签到").expect("签到应当在命令表里");
+        assert_eq!(sign.matcher, "签到");
+        assert_eq!(sign.scope.label(), "群聊");
     }
 }

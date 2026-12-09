@@ -256,8 +256,10 @@ mod tests {
             .collect()
     }
 
+    /// 权重决定字号与透明度：面积 ∝ 词频（线性维度取 sqrt），越常出现越实。
     #[test]
-    fn opacity_tracks_frequency() {
+    fn weight_drives_font_size_and_opacity() {
+        // 透明度：最高频词完全不透明，最低频词更淡但不低于下界。
         let words = vec![WordItem::new("高频", 100), WordItem::new("低频", 1)];
         let svg = build_wordcloud_svg(&words, 800, 600, "t");
         let alphas = parse_alpha(&svg);
@@ -268,12 +270,8 @@ mod tests {
         assert!((hi - MAX_ALPHA).abs() < 0.01, "最高频词应完全不透明: {alphas:?}");
         assert!(lo < hi, "低频词应更透明: {alphas:?}");
         assert!(lo >= MIN_ALPHA - 0.01, "透明度不应低于下界: {alphas:?}");
-    }
 
-    #[test]
-    fn font_uses_sqrt_scaling_so_long_tail_stays_visible() {
-        // 面积 ∝ 词频 ⇒ 线性维度 ∝ sqrt(词频)。
-        // 若改成线性映射，权重 1/100 的词会直接掉到最小字号。
+        // 字号：若改成线性映射，权重 1/100 的词会直接掉到最小字号。
         let words = vec![WordItem::new("头", 100), WordItem::new("尾", 1)];
         let svg = build_wordcloud_svg(&words, 900, 700, "t");
         let fonts = body_fonts(&svg);
@@ -286,10 +284,8 @@ mod tests {
             "期望 sqrt 映射得到 {expected:.1}，实际 {tail:.1}"
         );
         assert!(tail > MIN_FONT + 1.0, "长尾词不应掉到最小字号");
-    }
 
-    #[test]
-    fn equal_weights_get_identical_style() {
+        // 同权重 → 同样的字号与透明度。
         let words = vec![WordItem::new("甲", 5), WordItem::new("乙", 5)];
         let svg = build_wordcloud_svg(&words, 800, 600, "t");
         let alphas = parse_alpha(&svg);
@@ -297,10 +293,20 @@ mod tests {
         assert!((alphas[0] - alphas[1]).abs() < 1e-6, "同频词样式应一致: {alphas:?}");
         let fonts = body_fonts(&svg);
         assert!((fonts[0] - fonts[1]).abs() < 1e-6, "同频词字号应一致: {fonts:?}");
+
+        // 权重最高的词拿到最大字号。
+        let words = vec![WordItem::new("大词", 100), WordItem::new("小词", 1)];
+        let svg = build_wordcloud_svg(&words, 800, 600, "t");
+        let placed = parse_placed(&svg);
+        assert!(
+            placed.iter().any(|(_, _, fs)| *fs > 60.0),
+            "权重最高的词应获得最大字号: {placed:?}"
+        );
     }
 
+    /// 无论词表正常、为空还是含特殊字符，产出的都得是可解析的 SVG。
     #[test]
-    fn builds_svg_with_all_words_when_space_allows() {
+    fn svgs_stay_valid_for_edge_inputs() {
         let words = vec![
             WordItem::new("签到", 10),
             WordItem::new("骰子", 8),
@@ -312,20 +318,14 @@ mod tests {
         assert!(svg.contains("词云"));
         assert!(svg.contains("群聊词云"));
         assert!(svg.ends_with("</svg>\n"));
-    }
 
-    #[test]
-    fn escapes_special_characters() {
-        let words = vec![WordItem::new("a<b>&c", 1)];
-        let svg = build_wordcloud_svg(&words, 400, 300, "t");
-        assert!(svg.contains("a&lt;b&gt;&amp;c"));
-        assert!(!svg.contains("a<b>&c"));
-    }
+        // 上游没数据时也要能渲染（空词表不是错误）。
+        let empty = build_wordcloud_svg(&[], 400, 300, "空");
+        assert!(empty.contains("</svg>"));
 
-    #[test]
-    fn empty_input_still_produces_valid_svg() {
-        let svg = build_wordcloud_svg(&[], 400, 300, "空");
-        assert!(svg.contains("</svg>"));
+        let escaped = build_wordcloud_svg(&[WordItem::new("a<b>&c", 1)], 400, 300, "t");
+        assert!(escaped.contains("a&lt;b&gt;&amp;c"));
+        assert!(!escaped.contains("a<b>&c"));
     }
 
     #[test]
@@ -395,14 +395,5 @@ mod tests {
             build_wordcloud_svg(&shuffled, 800, 600, "t"),
             "同权重词的顺序必须稳定，否则渲染缓存永不命中"
         );
-    }
-
-    #[test]
-    fn bigger_weight_gets_bigger_font_and_center_placement() {
-        let words = vec![WordItem::new("大词", 100), WordItem::new("小词", 1)];
-        let svg = build_wordcloud_svg(&words, 800, 600, "t");
-        let placed = parse_placed(&svg);
-        let big = placed.iter().find(|(_, _, fs)| *fs > 60.0);
-        assert!(big.is_some(), "权重最高的词应获得最大字号: {placed:?}");
     }
 }

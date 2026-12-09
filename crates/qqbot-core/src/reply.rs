@@ -169,25 +169,19 @@ mod tests {
         SendRequest::text(Target::group("G1"), "hi")
     }
 
-    /// 消息凭证落到 `reply_to`（即 `msg_id`），且不碰 `event_id`。
+    /// 凭证落到哪个字段是协议要求：消息凭证 → `reply_to`（`msg_id`），
+    /// 事件凭证 → `event_id`，没有凭证时两个字段都不能有
+    /// （带任何一个都会被官方当成被动回复）。
     #[test]
-    fn message_credential_sets_reply_to() {
+    fn credential_decides_which_reply_field_is_set() {
         let req = attach(request(), &Credential::Message("M1".into()));
         assert_eq!(req.reply_to.as_deref(), Some("M1"));
         assert!(req.event_id.is_none(), "消息凭证不应带 event_id");
-    }
 
-    /// 事件凭证落到 `event_id`，且不碰 `reply_to`。
-    #[test]
-    fn event_credential_sets_event_id() {
         let req = attach(request(), &Credential::Event("EV".into()));
         assert_eq!(req.event_id.as_deref(), Some("EV"));
         assert!(req.reply_to.is_none(), "事件凭证不应带 msg_id");
-    }
 
-    /// 没有凭证时两个字段都不能有 —— 带任何一个都会被官方当成被动回复。
-    #[test]
-    fn no_credential_leaves_request_untouched() {
         let req = attach(request(), &Credential::None);
         assert!(req.reply_to.is_none());
         assert!(req.event_id.is_none());

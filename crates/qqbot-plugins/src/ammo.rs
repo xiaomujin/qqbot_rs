@@ -463,13 +463,8 @@ mod tests {
         assert_eq!(bp.caliber, "Caliber545x39");
         assert!(!bp.tracer);
         assert_eq!(bp.base_price, 110);
-    }
-
-    #[test]
-    fn projectile_count_defaults_to_one() {
-        // 上游缺字段时是 0，显示成「0 发」会很怪。
-        let items = parse_ammo(FIXTURE, &ItemLangPack::new()).unwrap();
-        assert_eq!(items[0].projectile_count, 1);
+        // 上游缺这个字段时是 0，显示成「0 发」会很怪。
+        assert_eq!(bp.projectile_count, 1);
     }
 
     #[test]
@@ -507,7 +502,7 @@ mod tests {
         }
     }
 
-    /// 列表：每发两行，第二行是弹道与可点的「详情」。
+    /// 列表：每发两行，第二行是弹道与可点的「详情」；被截断时要说明条数。
     #[test]
     fn list_puts_ballistics_and_clickable_detail() {
         let md = render_list(&[ammo_stub()], 1);
@@ -521,10 +516,7 @@ mod tests {
         );
         assert!(md.contains('\u{200B}'), "行末要有零宽空格，否则不换行: {md}");
         assert!(!md.contains("匹配"), "没被截断就不该提条数: {md}");
-    }
 
-    #[test]
-    fn list_says_when_it_truncated() {
         let items: Vec<Ammo> = (0..10)
             .map(|i| {
                 let mut a = ammo_stub();

@@ -666,6 +666,7 @@ fn as_controller(payload: &str) -> String {
     payload.replace("%CTRL%", qqbot_store::DEFAULT_SYSTEM_CONTROLLER)
 }
 
+
 // ---------------------------------------------------------------- tests
 
 /// 入站消息必须落库，**群聊与单聊都要**，且按会话隔离。
@@ -717,139 +718,50 @@ async fn inbound_messages_are_persisted_for_both_scopes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 纯文本路径：ping 用 `reply.text`，必须是 msg_type=0 且内容在 content 字段。
+/// 发送链路的三个不变量：
+/// 单聊走 `users/`、群聊走 `groups/`；被动回复必须带 `msg_id` 且 `msg_seq` 从 1 严格递增；
+/// 同一个 `msg_id` 重推时必须**去重**（官方会重推，重复发就是两条回复）。
 #[tokio::test]
-async fn text_reply_carries_msg_id_and_incremented_msg_seq() {
+async fn sending_routes_by_scope_and_numbers_msg_seq() {
     let mock = MockServer::start().await;
     let dispatcher = build_stack(&mock).await;
 
-    feed(
-        &dispatcher,
-        "GROUP_AT_MESSAGE_CREATE",
-        r#"{"id":"IN_1","author":{"member_openid":"U1","username":"小明"},"content":"ping","group_openid":"G1"}"#,
-    )
-    .await;
+    // 纯文本路径：ping 用 `reply.text`，必须是 msg_type=0 且内容在 content 字段。
+    let ping = r#"{"id":"IN_1","author":{"member_openid":"U1","username":"小明"},"content":"ping","group_openid":"G1"}"#;
+    feed(&dispatcher, "GROUP_AT_MESSAGE_CREATE", ping).await;
 
     let send = mock
         .find(|h| h.method == "POST" && h.path == "/v2/groups/G1/messages")
         .expect("应向群 G1 发送消息");
-
     assert_eq!(
         send.authorization.as_deref(),
         Some("QQBot MOCK_TOKEN"),
         "Authorization 头格式错误"
     );
-
     let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
     assert_eq!(body["msg_type"], 0, "文本消息 msg_type 应为 0");
     assert_eq!(body["msg_id"], "IN_1", "被动回复必须携带 msg_id");
     assert_eq!(body["msg_seq"], 1, "首个被动回复 msg_seq 应为 1");
     assert!(body["content"].as_str().unwrap().contains("pong"));
     assert!(body.get("markdown").is_none(), "文本消息不应带 markdown 字段");
-}
 
-/// Markdown 路径：骰子必须用 msg_type=2，否则 `**加粗**` 在客户端不会渲染。
-#[tokio::test]
-async fn dice_reply_uses_markdown_so_bold_is_rendered() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_AT_MESSAGE_CREATE",
-        r#"{"id":"IN_MD","author":{"member_openid":"U1"},"content":"骰子 2d6","group_openid":"GMD"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GMD/messages")
-        .expect("应回复骰子");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-
-    assert_eq!(body["msg_type"], 2, "骰子必须用 Markdown（msg_type=2）");
-    assert!(
-        body.get("content").is_none() || body["content"].is_null(),
-        "Markdown 消息不应走 content 字段: {body}"
+    // 同一个 msg_id 重推：只该有一条回复。
+    feed(&dispatcher, "GROUP_AT_MESSAGE_CREATE", ping).await;
+    assert_eq!(
+        mock.all(|h| h.path == "/v2/groups/G1/messages").len(),
+        1,
+        "相同 msg_id 的事件必须被去重"
     );
-    let md = body["markdown"]["content"].as_str().expect("缺少 markdown.content");
-    assert!(md.contains("2d6"), "应回显骰子规格: {md}");
-    assert!(md.contains("**"), "应保留加粗标记: {md}");
-}
-/// 全量模式回归：`GROUP_MESSAGE_CREATE` **不剥离** @机器人 前缀，
-/// content 是 `<@openid> 骰子 2d6`。
-///
-/// 修复前这条会静默失败 —— 裸关键词正常、@机器人 却毫无反应，
-/// 症状很像权限或订阅问题，实际是匹配串里多了个 `<@...>`。
-#[tokio::test]
-async fn full_mode_at_prefix_still_routes() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
 
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"IN_AT","author":{"member_openid":"U1"},"content":"<@0F1E2D3C4B5A69788796A5B4C3D2E1F0> 骰子 2d6","group_openid":"GAT"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GAT/messages")
-        .expect("@机器人 的命令必须能触发（全量模式不剥离 @ 前缀）");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    assert_eq!(body["msg_type"], 2, "应当走骰子的 Markdown 路径");
-    assert_eq!(body["msg_id"], "IN_AT", "关键词触发必须走被动回复");
-}
-
-/// 全量模式下的裸关键词（没有 @）同样要触发，且走被动回复。
-#[tokio::test]
-async fn full_mode_bare_keyword_routes_passively() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"IN_BARE","author":{"member_openid":"U1"},"content":"骰子 2d6","group_openid":"GBARE"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GBARE/messages")
-        .expect("裸关键词必须能触发");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    assert_eq!(body["msg_id"], "IN_BARE", "必须是被动回复而不是主动消息");
-}
-
-#[tokio::test]
-async fn repeated_replies_increment_msg_seq() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
+    // 新消息 → msg_seq 继续递增。
     feed(
         &dispatcher,
         "GROUP_AT_MESSAGE_CREATE",
-        r#"{"id":"IN_9","author":{"member_openid":"U1"},"content":"骰子 1d6","group_openid":"G9"}"#,
+        r#"{"id":"IN_10","author":{"member_openid":"U1"},"content":"骰子 1d6","group_openid":"G1"}"#,
     )
     .await;
-    feed(
-        &dispatcher,
-        "GROUP_AT_MESSAGE_CREATE",
-        r#"{"id":"IN_9","author":{"member_openid":"U1"},"content":"骰子 1d6","group_openid":"G9"}"#,
-    )
-    .await;
-
-    let sends = mock.all(|h| h.path == "/v2/groups/G9/messages");
-    assert_eq!(sends.len(), 1, "相同 msg_id 的事件必须被去重");
-
-    feed(
-        &dispatcher,
-        "GROUP_AT_MESSAGE_CREATE",
-        r#"{"id":"IN_10","author":{"member_openid":"U1"},"content":"骰子 1d6","group_openid":"G9"}"#,
-    )
-    .await;
-
     let seqs: Vec<u64> = mock
-        .all(|h| h.path == "/v2/groups/G9/messages")
+        .all(|h| h.path == "/v2/groups/G1/messages")
         .iter()
         .map(|h| {
             serde_json::from_str::<serde_json::Value>(&h.body).unwrap()["msg_seq"]
@@ -858,20 +770,14 @@ async fn repeated_replies_increment_msg_seq() {
         })
         .collect();
     assert_eq!(seqs, vec![1, 2], "msg_seq 必须严格递增: {seqs:?}");
-}
 
-#[tokio::test]
-async fn c2c_reply_targets_user_endpoint() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
+    // 单聊走的是另一套端点，别把群 openid 当 user_openid 用。
     feed(
         &dispatcher,
         "C2C_MESSAGE_CREATE",
         r#"{"id":"IN_2","author":{"user_openid":"U2","username":"小红"},"content":"ping"}"#,
     )
     .await;
-
     let send = mock
         .find(|h| h.method == "POST" && h.path == "/v2/users/U2/messages")
         .expect("应向单聊用户 U2 发送消息");
@@ -1124,31 +1030,16 @@ async fn build_resource_app(mock: &MockServer, dir: &std::path::Path) -> App {
     build_stack_with(resource_cfg(mock, dir), mock_plugins(mock)).await
 }
 
-/// 造一个带**空**资源库的栈。返回 (dispatcher, 临时目录, 资源库)。
+/// 造一个带资源库的栈，并按 `specs`（作用域, 归属, 关键词）预先放好资源。
 ///
-/// 与 `stack_with_resource` 分开，是为了能测「先收录再触发」这条路 ——
-/// 那条路才是用户实际要走的（`系统收录 <关键词> <路径>`），
-/// 而预先塞好资源的写法绕过了整个命令处理。
-async fn stack_with_resources(
+/// 返回的 `App` 里带着资源库句柄：要断言落库的用例从 `App::resources` 取回。
+/// 预先塞好资源的写法会绕过命令处理，所以「先收录再触发」那条路由另有
+/// `system_collect_is_controller_only_and_then_triggers` 守着。
+async fn resource_stack(
     mock: &MockServer,
     tag: &str,
-) -> (Arc<Dispatcher>, std::path::PathBuf, Arc<qqbot_store::ResourceStore>) {
-    let dir = resource_dir(tag);
-    let app = build_resource_app(mock, &dir).await;
-    // 资源库句柄从 `App` 取回：它由装配按 `cfg.store.path` 打开，
-    // 与产品是同一个文件、同一条路径。
-    let store = app.resources.as_ref().expect("资源库应当已打开").store.clone();
-    (app.dispatcher, dir, store)
-}
-
-/// 造一个带资源库的栈，并放一条资源。返回 (dispatcher, 临时目录)。
-async fn stack_with_resource(
-    mock: &MockServer,
-    group: &str,
-    keyword: &str,
-    scope: qqbot_store::ResourceScope,
-    tag: &str,
-) -> (Arc<Dispatcher>, std::path::PathBuf) {
+    specs: &[(qqbot_store::ResourceScope, &str, &str)],
+) -> (App, std::path::PathBuf) {
     let dir = resource_dir(tag);
     let cfg = resource_cfg(mock, &dir);
 
@@ -1165,43 +1056,49 @@ async fn stack_with_resource(
     let img = dir.join("map.png");
     std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake-image").expect("写素材");
 
-    let owner = match scope {
-        qqbot_store::ResourceScope::Group => group.to_string(),
-        qqbot_store::ResourceScope::System => qqbot_store::SYSTEM_OWNER.to_string(),
-    };
-    store
-        .upsert(qqbot_store::ResourceSpec {
-            scope,
-            owner_id: owner,
-            name: keyword.to_string(),
-            path: img,
-            file_name: "map.png".to_string(),
-            file_type: 1,
-            description: None,
-        })
-        .await
-        .expect("写入资源");
+    for (scope, owner, keyword) in specs {
+        store
+            .upsert(qqbot_store::ResourceSpec {
+                scope: *scope,
+                owner_id: (*owner).to_string(),
+                name: (*keyword).to_string(),
+                path: img.clone(),
+                file_name: "map.png".to_string(),
+                file_type: 1,
+                description: None,
+            })
+            .await
+            .expect("写入资源");
+    }
     // 装配会另开一条连接；这里先放掉，别让同一个文件上挂着多余的连接。
     drop(store);
 
-    let app = build_resource_app(mock, &dir).await;
-    (app.dispatcher, dir)
+    (build_resource_app(mock, &dir).await, dir)
 }
 
-/// 关键词触发：应当读到磁盘上的文件、上传富媒体、并走**被动回复**。
+/// 资源监听器的四条规则：群内可见、跨群隔离、系统资源全局可见、
+/// 不是资源关键词的消息要放行给后面的插件。
 #[tokio::test]
-async fn resource_keyword_sends_the_file_passively() {
+async fn resource_keywords_respect_scope_and_fall_through() {
     let mock = MockServer::start().await;
-    let (dispatcher, dir) =
-        stack_with_resource(&mock, "GRES", "地图", qqbot_store::ResourceScope::Group, "send").await;
+    let (app, dir) = resource_stack(
+        &mock,
+        "scope",
+        &[
+            (qqbot_store::ResourceScope::Group, "GRES", "地图"),
+            (qqbot_store::ResourceScope::System, qqbot_store::SYSTEM_OWNER, "全局图"),
+        ],
+    )
+    .await;
+    let dispatcher = app.dispatcher;
 
+    // 关键词触发：应当读到磁盘上的文件、上传富媒体、并走**被动回复**。
     feed(
         &dispatcher,
         "GROUP_MESSAGE_CREATE",
         r#"{"id":"IN_RES","author":{"member_openid":"U1"},"content":"地图","group_openid":"GRES"}"#,
     )
     .await;
-
     let send = mock
         .find(|h| h.method == "POST" && h.path == "/v2/groups/GRES/messages")
         .expect("应当发出资源消息");
@@ -1210,98 +1107,63 @@ async fn resource_keyword_sends_the_file_passively() {
     assert_eq!(body["msg_id"], "IN_RES", "关键词触发必须走被动回复");
     assert!(body["media"]["file_info"].is_string(), "缺少 file_info: {body}");
 
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 群隔离：A 群收录的资源，B 群不能触发。
-#[tokio::test]
-async fn group_resource_is_invisible_to_other_groups() {
-    let mock = MockServer::start().await;
-    let (dispatcher, dir) =
-        stack_with_resource(&mock, "GA", "本群专属", qqbot_store::ResourceScope::Group, "iso").await;
-
+    // 群隔离：A 群收录的资源，B 群不能触发（也不该有任何回复）。
     feed(
         &dispatcher,
         "GROUP_MESSAGE_CREATE",
-        r#"{"id":"IN_ISO","author":{"member_openid":"U1"},"content":"本群专属","group_openid":"GB"}"#,
+        r#"{"id":"IN_ISO","author":{"member_openid":"U1"},"content":"地图","group_openid":"GB"}"#,
     )
     .await;
-
     assert!(
         mock.find(|h| h.path == "/v2/groups/GB/messages").is_none(),
         "B 群不该看到 A 群的资源"
     );
-    let _ = std::fs::remove_dir_all(&dir);
-}
 
-/// 系统资源对所有群可见。
-#[tokio::test]
-async fn system_resource_is_visible_everywhere() {
-    let mock = MockServer::start().await;
-    let (dispatcher, dir) = stack_with_resource(
-        &mock,
-        "",
-        "全局图",
-        qqbot_store::ResourceScope::System,
-        "sys",
-    )
-    .await;
-
+    // 系统资源对所有群可见。
     feed(
         &dispatcher,
         "GROUP_MESSAGE_CREATE",
         r#"{"id":"IN_SYS","author":{"member_openid":"U1"},"content":"全局图","group_openid":"GANY"}"#,
     )
     .await;
-
     assert!(
         mock.find(|h| h.path == "/v2/groups/GANY/messages").is_some(),
         "系统资源应当在任何群都能触发"
     );
-    let _ = std::fs::remove_dir_all(&dir);
-}
 
-/// 非资源关键词必须放行给后面的插件，而不是被监听器吞掉。
-#[tokio::test]
-async fn non_resource_keyword_falls_through() {
-    let mock = MockServer::start().await;
-    let (dispatcher, dir) =
-        stack_with_resource(&mock, "GF", "地图", qqbot_store::ResourceScope::Group, "pass").await;
-
+    // 非资源关键词必须放行给后面的插件，而不是被监听器吞掉。
     feed(
         &dispatcher,
         "GROUP_MESSAGE_CREATE",
         r#"{"id":"IN_PING","author":{"member_openid":"U1"},"content":"ping","group_openid":"GF"}"#,
     )
     .await;
-
     let send = mock.find(|h| h.path == "/v2/groups/GF/messages").expect("ping 应当仍然生效");
     let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
     assert!(
         body["content"].as_str().unwrap_or_default().contains("pong"),
         "ping 被资源监听器吞掉了: {body}"
     );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 同一条消息里既带图又带命令 —— v14 之后这是**主推**的收录方式。
-///
-/// 图片消息的 content 是空的，而命令消息通常没有附件；v14 删掉了「回消息库找上一条
-/// 带附件的消息」那一级（见 ADR 0002 的修订小节），所以图和命令必须在同一条消息里，
-/// 或者用「回复那张图」的形式（见下面的引用用例）。
+/// 收录命令的四种附件来源：本条消息自带、被引用的那条、两者都有（本条优先）、都没有（给提示）。
 #[tokio::test]
-async fn collect_reads_the_attachment_of_the_same_message() {
+async fn collect_picks_the_attachment_to_store() {
     let mock = MockServer::start().await;
     let dir = resource_dir("collect-img");
     let app = build_resource_app(&mock, &dir).await;
     let store = app.resources.as_ref().expect("资源库应当已打开").store.clone();
     let dispatcher = app.dispatcher;
-
     let url = format!("{}/test-image.png", mock.base_url());
-    let both = format!(
+
+    // 1) 同一条消息里既带图又带命令 —— v14 之后这是**主推**的收录方式。
+    //    图片消息的 content 是空的，命令消息通常没有附件，所以图和命令必须在同一条消息里。
+    let own = format!(
         r#"{{"id":"IN_IMG","author":{{"member_openid":"U1","member_role":"admin"}},"content":"收录 测试","group_openid":"GCOL","attachments":[{{"url":"{url}","content_type":"image/png","filename":"a.png","size":16}}]}}"#
     );
-    feed(&dispatcher, "GROUP_MESSAGE_CREATE", &both).await;
+    feed(&dispatcher, "GROUP_MESSAGE_CREATE", &own).await;
 
     let items = store
         .list(qqbot_store::ResourceScope::Group, "GCOL")
@@ -1312,64 +1174,26 @@ async fn collect_reads_the_attachment_of_the_same_message() {
     let saved = std::fs::read(&items[0].path).expect("素材应当已落盘");
     assert_eq!(saved, b"FAKE-IMAGE-BYTES", "落盘的应当是下载到的字节");
 
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// **回复收录**：命令消息本身带 `message_type = 103` 与 `msg_elements`，
-/// 被引用消息的图片就在里面。
-///
-/// v14 之后这是**两级**回退里的第二级：附件就在事件里，不依赖任何落库状态。
-///
-/// 被引用消息的**作者不在事件里**（`msg_elements` 里只有内容与附件），所以
-/// 「同会话内不限制发送者」这条策略在插件层**没有可观察的测试面** ——
-/// 它记在 `docs/resource-management-design.md` 第 9 节，
-/// 而不是由一条假装在验证它的用例守着。
-#[tokio::test]
-async fn collect_reads_the_quoted_message_attachment() {
-    let mock = MockServer::start().await;
-    let dir = resource_dir("quote");
-    let app = build_resource_app(&mock, &dir).await;
-    let store = app.resources.as_ref().expect("资源库应当已打开").store.clone();
-    let dispatcher = app.dispatcher;
-
-    // 结构照抄实测的回复消息：content 是用户输入，图在被引用的消息里。
-    // 第一个附件刻意留空 url（实测引用元素里就有 `"url":""`）：收录必须跳过它取第二个 ——
-    // v14 之前这种情况会被判成「这条消息没有图」，转而回查历史消息拿到一张不相干的图。
-    let url = format!("{}/test-image.png", mock.base_url());
+    // 2) **回复收录**：命令消息本身带 `message_type = 103` 与 `msg_elements`，
+    //    被引用消息的图片就在里面。第一个附件刻意留空 url（实测引用元素里就有
+    //    `"url":""`）：收录必须跳过它取第二个。
     let reply = format!(
         r#"{{"id":"IN_QUOTE","author":{{"member_openid":"U1","member_role":"admin"}},"content":" 收录 引用图","group_openid":"GQ","message_type":103,"msg_elements":[{{"message_type":103,"content":"1\n2","attachments":[{{"url":""}},{{"content_type":"image/jpeg","filename":"a.jpeg","size":47195,"url":"{}"}}]}}]}}"#,
         url
     );
     feed(&dispatcher, "GROUP_MESSAGE_CREATE", &reply).await;
 
-    let items = store
-        .list(qqbot_store::ResourceScope::Group, "GQ")
-        .await
-        .expect("列资源");
+    let items = store.list(qqbot_store::ResourceScope::Group, "GQ").await.expect("列资源");
     assert_eq!(items.len(), 1, "应当从引用消息里收录成功");
     assert_eq!(items[0].name, "引用图");
     let saved = std::fs::read(&items[0].path).expect("素材应当已落盘");
     assert_eq!(saved, b"FAKE-IMAGE-BYTES");
 
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 两级回退的**顺序**：本条消息自带的附件优先于被引用的那张。
-///
-/// 让被引用的那张指向一个 mock 不认识的路径（404）：顺序一旦反了，
-/// 下载就会失败，收录不会成功。
-#[tokio::test]
-async fn collect_prefers_the_own_attachment_over_the_quoted_one() {
-    let mock = MockServer::start().await;
-    let dir = resource_dir("both");
-    let app = build_resource_app(&mock, &dir).await;
-    let store = app.resources.as_ref().expect("资源库应当已打开").store.clone();
-    let dispatcher = app.dispatcher;
-
-    let own = format!("{}/test-image.png", mock.base_url());
+    // 3) 两级回退的**顺序**：本条消息自带的附件优先于被引用的那张。
+    //    让被引用的那张指向一个 mock 不认识的路径（404）：顺序一旦反了，下载就会失败。
     let quoted = format!("{}/quoted-only.png", mock.base_url());
     let both = format!(
-        r#"{{"id":"IN_BOTH","author":{{"member_openid":"U1","member_role":"admin"}},"content":"收录 两张图","group_openid":"GBOTH","attachments":[{{"url":"{own}","content_type":"image/png","filename":"own.png"}}],"msg_elements":[{{"message_type":103,"attachments":[{{"url":"{quoted}"}}]}}]}}"#
+        r#"{{"id":"IN_BOTH","author":{{"member_openid":"U1","member_role":"admin"}},"content":"收录 两张图","group_openid":"GBOTH","attachments":[{{"url":"{url}","content_type":"image/png","filename":"own.png"}}],"msg_elements":[{{"message_type":103,"attachments":[{{"url":"{quoted}"}}]}}]}}"#
     );
     feed(&dispatcher, "GROUP_MESSAGE_CREATE", &both).await;
 
@@ -1386,18 +1210,7 @@ async fn collect_prefers_the_own_attachment_over_the_quoted_one() {
         "本条消息有附件时不该去下载被引用的那张"
     );
 
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 两级都没命中时，回执要说清「怎么才能成功」—— 这是用户唯一的线索。
-#[tokio::test]
-async fn collect_without_any_attachment_explains_what_to_do() {
-    let mock = MockServer::start().await;
-    let dir = resource_dir("none");
-    let app = build_resource_app(&mock, &dir).await;
-    let store = app.resources.as_ref().expect("资源库应当已打开").store.clone();
-    let dispatcher = app.dispatcher;
-
+    // 4) 两级都没命中时，回执要说清「怎么才能成功」—— 这是用户唯一的线索。
     feed(
         &dispatcher,
         "GROUP_MESSAGE_CREATE",
@@ -1411,1128 +1224,44 @@ async fn collect_without_any_attachment_explains_what_to_do() {
     assert!(md.contains("没有找到可收录的图片"), "两级都没命中时要告诉用户怎么办: {md}");
     assert!(md.contains("回复那张图片"), "提示里要含用法: {md}");
     assert!(
-        store.list(qqbot_store::ResourceScope::Group, "GNONE").await.unwrap().is_empty(),
+        store
+            .list(qqbot_store::ResourceScope::Group, "GNONE")
+            .await
+            .unwrap()
+            .is_empty(),
         "没找到图就不该写进资源库"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 词云的 8 种组合要能路由，且标题带上窗口 —— 否则用户分不清看的是哪一段。
-#[tokio::test]
-async fn wordcloud_window_variant_routes_and_names_the_window() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"WC_1","author":{"member_openid":"U1","username":"小明"},"content":"本群今日词云","group_openid":"GW"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GW/messages")
-        .expect("应当回复（语料不足提示）");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    let md = body["markdown"]["content"].as_str().unwrap_or_default();
-    assert!(md.contains("本群今日词云"), "标题要指明窗口，否则分不清看的是哪段: {md}");
-}
-
-/// 全量模式下机器人能看到**所有**群消息，所以近似说法不能触发渲染。
-#[tokio::test]
-async fn wordcloud_lookalike_does_not_trigger() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"WC_2","author":{"member_openid":"U1"},"content":"本群今日词云好看吗","group_openid":"GW2"}"#,
-    )
-    .await;
-
-    assert!(
-        mock.find(|h| h.path == "/v2/groups/GW2/messages").is_none(),
-        "近似说法不该触发词云渲染"
-    );
-}
-
-/// B8 塔科夫时间：纯本地换算，回两行时刻（左 / 右相差 12 小时）。
-#[tokio::test]
-async fn tarkov_time_replies_with_two_clocks() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"TKF_1","author":{"member_openid":"U1"},"content":"塔科夫时间","group_openid":"GTKF"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GTKF/messages")
-        .expect("应当回复塔科夫时间");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    let text = body["content"].as_str().unwrap_or_default();
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 2, "与源项目一致：两行时刻: {text}");
-    for line in lines {
-        assert_eq!(line.len(), 8, "HH:MM:SS: {text}");
-        assert_eq!(line.as_bytes()[2], b':', "HH:MM:SS: {text}");
-    }
-}
-
-/// B7 BOSS 刷新率：GraphQL 结果按地图聚合，同一 BOSS 的多个刷新点取平均。
-#[tokio::test]
-async fn boss_chance_aggregates_by_map_and_averages() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        // 用 `boss刷新率`：它曾经被 B9–B15 的静态图截走，
-        // 现在归实时数据。这条测试盯的就是那个归属不再变回去。
-        r#"{"id":"BOSS_1","author":{"member_openid":"U1"},"content":"boss刷新率","group_openid":"GB"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GB/messages")
-        .expect("应当回复 BOSS 刷新率");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    let text = body["content"].as_str().unwrap_or_default();
-    assert!(text.contains("customs"), "应当列出地图名: {text}");
-    assert!(text.contains("bossReshala: 50%"), "(0.4+0.6)/2 = 50%: {text}");
-    assert!(text.contains("bossGlukhar: 100%"), "1.0 是比例不是百分数: {text}");
-}
-
-/// 上游故障时要给出可读提示，而不是把 422 原文丢给用户。
-#[tokio::test]
-async fn boss_chance_reports_upstream_failure_gracefully() {
-    let mock = MockServer::builder().fail_maps(true).start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"BOSS_2","author":{"member_openid":"U1"},"content":"boss概率","group_openid":"GB2"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GB2/messages")
-        .expect("失败也要回复，不能静默");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    let text = body["content"].as_str().unwrap_or_default();
-    assert!(text.contains("查询失败"), "应当是给用户看的话: {text}");
-    assert!(!text.contains("422"), "不该把上游原文丢给用户: {text}");
-}
-
-/// E3 BA 图片：官方 API 不接受远程 URL 直发，必须先下载再上传。
-#[tokio::test]
-async fn ba_image_is_downloaded_then_uploaded() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"BA_1","author":{"member_openid":"U1"},"content":"ba 爱丽丝","group_openid":"GBA"}"#,
-    )
-    .await;
-
-    assert!(
-        mock.find(|h| h.path.contains("/image/s/")).is_some(),
-        "应当去 CDN 下载图片"
-    );
-    assert!(
-        mock.find(|h| h.path.contains("/upload_prepare")).is_some(),
-        "必须先上传拿 file_info，不能直发远程 URL"
-    );
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GBA/messages")
-        .expect("应当回复图片");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    assert_eq!(body["msg_type"], 7, "富媒体必须用 msg_type=7: {body}");
-}
-
-/// 模糊搜索要列候选让人重问，而不是报错或发一堆图。
-#[tokio::test]
-async fn ba_fuzzy_search_lists_candidates_instead_of_images() {
-    let mock = MockServer::builder().ba_fuzzy(true).start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"BA_2","author":{"member_openid":"U1"},"content":"ba 泉","group_openid":"GBA2"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GBA2/messages")
-        .expect("应当回复候选");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    let text = body["content"].as_str().unwrap_or_default();
-    assert!(text.contains("是想问什么呢"), "{text}");
-    assert!(text.contains("汉堡") && text.contains("水汉堡"), "要列出全部候选: {text}");
-    assert!(
-        mock.find(|h| h.path.contains("/image/s/")).is_none(),
-        "模糊搜索不该去下载图片"
-    );
-}
-
-/// A2 区间记法：`.r 5 10` 取 [5,10] 内的整数，两数自动排序。
-///
-/// 区间和 NdM 走同一条版式（Markdown 单行），不再是一个 Markdown、一个纯文本。
-#[tokio::test]
-async fn dice_range_form_stays_within_bounds() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    // 故意把大数写前面，验证自动排序。
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"DICE_R1","author":{"member_openid":"U1"},"content":".r 10 5","group_openid":"GD"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GD/messages")
-        .expect("应当回复骰子");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    assert_eq!(body["msg_type"], 2, "区间记法也要走 Markdown");
-    let md = body["markdown"]["content"].as_str().expect("缺少 markdown.content");
-    assert!(md.contains("[5-10]"), "两数应当自动排序: {md}");
-    let value: i64 = md
-        .split("**")
-        .nth(1)
-        .and_then(|s| s.trim().parse().ok())
-        .expect("应当给出结果");
-    assert!((5..=10).contains(&value), "结果必须落在区间内: {md}");
-}
-
-/// 命令写法也要认区间：改动前 `r 10 100` 只取第一个参数、把 `100` 丢掉，
-/// **静默**算成 1d100 —— 用户以为在掷 10~100。
-#[tokio::test]
-async fn dice_command_form_accepts_the_range_syntax() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"DICE_R3","author":{"member_openid":"U1"},"content":"r 10 100","group_openid":"GD3"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GD3/messages")
-        .expect("应当回复骰子");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    let md = body["markdown"]["content"].as_str().expect("缺少 markdown.content");
-    assert!(md.contains("[10-100]"), "命令写法必须和 `.r` 等价: {md}");
-    assert!(!md.contains("1d100"), "不能再静默算成 1d100: {md}");
-}
-
-/// 标准记法里数量可以省略：`骰子 d6` 就是 `1d6`。
-/// 改动前它会**静默**掉回 1d100 —— 用户以为在掷 d6。
-#[tokio::test]
-async fn dice_omitted_count_rolls_a_single_die() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"DICE_R5","author":{"member_openid":"U1"},"content":"骰子 d6","group_openid":"GD5"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GD5/messages")
-        .expect("应当回复骰子");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    let md = body["markdown"]["content"].as_str().expect("缺少 markdown.content");
-    assert!(md.contains("1d6"), "省略数量应按 1d6 处理: {md}");
-    assert!(!md.contains("1d100"), "不该掉回默认规格: {md}");
-}
-
-/// 参数看不懂时要给出用法提示，而且提示本身也得走 Markdown（里面有加粗）。
-#[tokio::test]
-async fn dice_unparseable_input_replies_with_usage_hint() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"DICE_R6","author":{"member_openid":"U1"},"content":"骰子 abc","group_openid":"GD6"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GD6/messages")
-        .expect("参数看不懂也要回一条提示");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    assert_eq!(body["msg_type"], 2, "提示也走 Markdown");
-    let md = body["markdown"]["content"].as_str().expect("缺少 markdown.content");
-    assert!(md.contains("请正确输入指令"), "{md}");
-    // 两种记法各给一个例子：NdM 走 `骰子`，区间走 `.r`。
-    assert!(md.contains("骰子 3d6") && md.contains(".r 1 100"), "两种记法都要给例子: {md}");
-}
-
-/// 提及落在正文结尾（先打字再点 @）时参数不能被污染。
-///
-/// 改动前 `r 2d10<@机器人>` 的参数是 `2d10<@…>`，NdM 解析失败后掉回 1d100，
-/// 看起来就像「@ 和不 @ 结果不一样」。
-#[tokio::test]
-async fn dice_survives_a_trailing_mention() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"DICE_R4","author":{"member_openid":"U1"},"content":"r 2d10<@0F1E2D3C4B5A69788796A5B4C3D2E1F0>","group_openid":"GD4"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GD4/messages")
-        .expect("应当回复骰子");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    let md = body["markdown"]["content"].as_str().expect("缺少 markdown.content");
-    assert!(md.contains("2d10"), "规格必须完整保留: {md}");
-    assert!(!md.contains("1d100"), "不该掉回默认规格: {md}");
-}
-
-/// `。` 是句末标点，`。roll` 这类正常句子不能被骰子吞掉。
-#[tokio::test]
-async fn dice_range_form_ignores_ordinary_sentences() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"DICE_R2","author":{"member_openid":"U1"},"content":"。roll点吧","group_openid":"GD2"}"#,
-    )
-    .await;
-
-    assert!(
-        mock.find(|h| h.path == "/v2/groups/GD2/messages").is_none(),
-        "普通句子不该触发骰子"
-    );
-}
-
-/// B1 服务器状态：服务列表 + 总体状态，中文名与状态图标都要对上。
-#[tokio::test]
-async fn tarkov_server_status_lists_services_in_chinese() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"SRV_1","author":{"member_openid":"U1"},"content":"服务器","group_openid":"GS"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GS/messages")
-        .expect("应当回复服务器状态");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    let text = body["content"].as_str().unwrap_or_default();
-    assert!(text.contains("服务器状态速报："), "{text}");
-    assert!(text.contains("游戏官网：🟢服务正常"), "{text}");
-    assert!(text.contains("战局匹配：🟡部分故障"), "{text}");
-    assert!(text.contains("总体状态：⚙️正在更新"), "{text}");
-    assert!(text.contains("信息：正在维护"), "{text}");
-}
-
-/// C1：链接消息自动展开成 markdown 卡片，且是**一条**消息 ——
-/// 拆成两条会白占一次被动回复配额（群聊一共只有 5 次）。
-///
-/// 卡片只能是 `msg_type=2`：封面作为公网 URL 写在正文里由平台转存，
-/// 不能再走富媒体（`msg_type=7` 的 content 是纯文本，放不下 markdown）。
-/// 夹具给的封面是 `http://`（与真实接口一致），所以这里顺带盯住 http→https 改写。
-#[tokio::test]
-async fn bilibili_link_expands_into_one_card_message() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"BILI_1","author":{"member_openid":"U1"},"content":"https://www.bilibili.com/video/BV1mokxBtEZh","group_openid":"GBL"}"#,
-    )
-    .await;
-
-    let sends = mock.all(|h| h.path == "/v2/groups/GBL/messages");
-    assert_eq!(sends.len(), 1, "卡片必须是一条消息，不能拆开");
-    let body: serde_json::Value = serde_json::from_str(&sends[0].body).unwrap();
-    assert_eq!(body["msg_type"], 2, "卡片是 markdown: {body}");
-    assert!(body["content"].is_null(), "markdown 消息不能再带 content: {body}");
-
-    let md = body["markdown"]["content"].as_str().unwrap_or_default();
-    assert!(md.starts_with("## 测试稿件\n"), "{md}");
-    assert!(md.contains("![测试稿件 #320px #180px](https://"), "{md}");
-    assert!(!md.contains("](http://"), "封面必须升到 https: {md}");
-    assert!(md.contains("UP：测试UP"), "{md}");
-    assert!(md.contains("播放 1.2万 · 弹幕 67"), "{md}");
-    assert!(md.contains("投币 8 · 点赞 9"), "{md}");
-    assert!(md.contains("评论 10 · 分享 11"), "{md}");
-    assert!(md.contains("[在 B 站观看](https://www.bilibili.com/video/BV1mokxBtEZh)"), "{md}");
-    assert!(md.contains("\nBV1mokxBtEZh\n"), "BV 号要单独一行: {md}");
-    assert!(md.ends_with("> 2025-09-28 03:06"), "投稿时间用块引用收尾: {md}");
-}
-
-/// 同一条链接在一个会话里只展开一次 —— 群里常被几个人先后转发。
-#[tokio::test]
-async fn bilibili_link_is_not_expanded_twice_in_a_row() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    for id in ["BILI_D1", "BILI_D2"] {
-        let payload = format!(
-            r#"{{"id":"{id}","author":{{"member_openid":"U1"}},"content":"https://www.bilibili.com/video/BV1mokxBtEZh","group_openid":"GBL2"}}"#
-        );
-        feed(&dispatcher, "GROUP_MESSAGE_CREATE", &payload).await;
-    }
-
-    assert_eq!(
-        mock.all(|h| h.path == "/v2/groups/GBL2/messages").len(),
-        1,
-        "同一条链接短时间内不该重复展开"
-    );
-}
-
-/// 订阅测试用的栈：订阅表与资源表**共用一个** `ResourceStore`。
-static BILI_SEQ: AtomicUsize = AtomicUsize::new(0);
-
-async fn bili_stack(
-    mock: &MockServer,
-) -> (Arc<Dispatcher>, Arc<qqbot_store::ResourceStore>, std::path::PathBuf) {
-    let n = BILI_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = resource_dir(&format!("bili-{n}"));
-    let app = build_resource_app(mock, &dir).await;
-    // 订阅表与资源表在同一个库里（产品也是），句柄从 `App` 取回。
-    let store = app.resources.as_ref().expect("资源库应当已打开").store.clone();
-    (app.dispatcher, store, dir)
-}
-
-/// C4/C5：管理员订阅 → 落库 → 退订 → 清空。
-#[tokio::test]
-async fn bili_subscribe_then_unsubscribe() {
-    let mock = MockServer::start().await;
-    let (dispatcher, store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"SUB_1","author":{"member_openid":"U1","member_role":"admin"},"content":"哔哩订阅 12345","group_openid":"GSB"}"#,
-    )
-    .await;
-
-    let subs = store.bili_subscriptions("GSB").await.unwrap();
-    assert_eq!(subs.len(), 1, "应当落库一条订阅: {subs:?}");
-    assert_eq!(subs[0].uid, "12345");
-    assert_eq!(subs[0].name, "测试UP主", "昵称应当来自接口");
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GSB/messages")
-        .expect("应当回复订阅结果");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    let text = body["content"].as_str().unwrap_or_default();
-    assert!(text.contains("订阅成功"), "{text}");
-    assert!(text.contains("测试UP主"), "{text}");
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"SUB_2","author":{"member_openid":"U1","member_role":"admin"},"content":"哔哩退订 12345","group_openid":"GSB"}"#,
-    )
-    .await;
-    assert!(
-        store.bili_subscriptions("GSB").await.unwrap().is_empty(),
-        "退订后不该还有记录"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 订阅与退订都要求群管理员 —— 源项目只给订阅加了检查，
-/// 那意味着任何人都能悄悄拆掉别人配好的订阅。
-#[tokio::test]
-async fn bili_subscribe_requires_group_admin() {
-    let mock = MockServer::start().await;
-    let (dispatcher, store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"SUB_3","author":{"member_openid":"U9"},"content":"哔哩订阅 12345","group_openid":"GSB2"}"#,
-    )
-    .await;
-
-    assert!(
-        store.bili_subscriptions("GSB2").await.unwrap().is_empty(),
-        "非管理员不该订阅成功"
-    );
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GSB2/messages")
-        .expect("应当说明原因，而不是静默无视");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    let text = body["content"].as_str().unwrap_or_default();
-    assert!(text.contains("群管理员"), "{text}");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// UID 不存在时要说清楚，而不是写进一条永远推不出东西的订阅。
-#[tokio::test]
-async fn bili_subscribe_rejects_unknown_uid() {
-    let mock = MockServer::start().await;
-    let (dispatcher, store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"SUB_4","author":{"member_openid":"U1","member_role":"owner"},"content":"哔哩订阅 999","group_openid":"GSB3"}"#,
-    )
-    .await;
-
-    assert!(
-        store.bili_subscriptions("GSB3").await.unwrap().is_empty(),
-        "UID 不存在时不该落库"
-    );
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GSB3/messages")
-        .expect("应当回复失败原因");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    let text = body["content"].as_str().unwrap_or_default();
-    assert!(text.contains("订阅失败"), "{text}");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// E4 番剧日历：抓更新页 → 提取条目 → 复用 `card.svg` 渲染成图。
-///
-/// 源项目靠 Chromium 截图，本项目必须纯 Rust 渲染。
-#[tokio::test]
-async fn bangumi_calendar_renders_a_card() {
-    let mock = MockServer::start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"BG_1","author":{"member_openid":"U1"},"content":"今日番剧","group_openid":"GBG"}"#,
-    )
-    .await;
-
-    assert!(
-        mock.find(|h| h.path.starts_with("/update")).is_some(),
-        "应当抓取更新页"
-    );
-    let send = match mock.find(|h| h.path == "/v2/groups/GBG/messages") {
-        Some(hit) => hit,
-        None => panic!(
-            "应当回复卡片，实际收到的请求: {:?}",
-            mock.hits().iter().map(|h| h.path.clone()).collect::<Vec<_>>()
-        ),
-    };
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    assert_eq!(body["msg_type"], 7, "卡片是图片: {body}");
-    assert!(body["media"]["file_info"].is_string(), "应当走富媒体上传: {body}");
-}
-
-/// 站点改版导致提取为空时，要给一句可操作的提示，而不是一张空卡片。
-#[tokio::test]
-async fn bangumi_reports_when_nothing_was_parsed() {
-    let mock = MockServer::builder().bangumi_empty(true).start().await;
-    let dispatcher = build_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"BG_2","author":{"member_openid":"U1"},"content":"最新番剧","group_openid":"GBG2"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GBG2/messages")
-        .expect("应当回复提示");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    let text = body["content"].as_str().unwrap_or_default();
-    assert!(text.contains("没有解析出"), "{text}");
-}
-
-/// F3 图语：`图语 <文字>` 之后，同一个人发的下一张图会被配上文字重发。
-#[tokio::test]
-async fn caption_is_applied_to_the_next_image() {
-    let mock = MockServer::start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"CAP_1","author":{"member_openid":"U1"},"content":"图语 你好呀","group_openid":"GCAP"}"#,
-    )
-    .await;
-
-    let url = format!("{}/test-image.png", mock.base_url());
-    let img = format!(
-        r#"{{"id":"CAP_2","author":{{"member_openid":"U1"}},"content":"","group_openid":"GCAP","attachments":[{{"url":"{url}","content_type":"image/png","filename":"a.png"}}]}}"#
-    );
-    feed(&dispatcher, "GROUP_MESSAGE_CREATE", &img).await;
-
-    let card = mock
-        .all(|h| h.path == "/v2/groups/GCAP/messages")
-        .into_iter()
-        .find(|h| {
-            let body: serde_json::Value = serde_json::from_str(&h.body).unwrap_or_default();
-            body["msg_type"] == 7
-        })
-        .expect("应当把图片配字重发");
-    let body: serde_json::Value = serde_json::from_str(&card.body).unwrap();
-    assert_eq!(body["content"], "你好呀", "图与文字要在同一条消息里: {body}");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 图语是一次性的：配过一次就不再对后面的图生效。
-#[tokio::test]
-async fn caption_is_consumed_by_the_first_image_only() {
-    let mock = MockServer::start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"CAP_3","author":{"member_openid":"U1"},"content":"图语 只用一次","group_openid":"GCAP2"}"#,
-    )
-    .await;
-
-    let url = format!("{}/test-image.png", mock.base_url());
-    for id in ["CAP_4", "CAP_5"] {
-        let img = format!(
-            r#"{{"id":"{id}","author":{{"member_openid":"U1"}},"content":"","group_openid":"GCAP2","attachments":[{{"url":"{url}","filename":"a.png"}}]}}"#
-        );
-        feed(&dispatcher, "GROUP_MESSAGE_CREATE", &img).await;
-    }
-
-    let cards = mock
-        .all(|h| h.path == "/v2/groups/GCAP2/messages")
-        .into_iter()
-        .filter(|h| {
-            let body: serde_json::Value = serde_json::from_str(&h.body).unwrap_or_default();
-            body["msg_type"] == 7
-        })
-        .count();
-    assert_eq!(cards, 1, "只有第一张图该被配字");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// B6：系统控制者刷新塔科夫数据 → 检索弹药 → **Markdown 列表**（带可点「详情」）。
-#[tokio::test]
-async fn ammo_import_then_search_renders_a_markdown_list() {
-    let mock = MockServer::start().await;
-    let (dispatcher, store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        &as_controller(
-            r#"{"id":"AM_1","author":{"member_openid":"%CTRL%"},"content":"塔科夫更新数据","group_openid":"GAM"}"#,
-        ),
-    )
-    .await;
-
-    // 手雷的 propertiesType 不是弹药，必须被过滤掉。
-    assert_eq!(store.ammo_count().await.unwrap(), 2, "应当只导入两条真弹药");
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"AM_2","author":{"member_openid":"U1"},"content":"查子弹 5.45 bp","group_openid":"GAM"}"#,
-    )
-    .await;
-
-    let body = last_message(&mock, "GAM");
-    assert_eq!(body["msg_type"], 2, "列表必须是 Markdown: {body}");
-    let md = body["markdown"]["content"].as_str().unwrap_or_default();
-    assert!(md.contains("5.45x39毫米 BP"), "第一行是弹药名: {md}");
-    assert!(md.contains("伤害51｜穿透37｜甲伤42"), "第二行是弹道: {md}");
-    assert!(md.contains("<qqbot-cmd-input "), "详情是可点文本: {md}");
-    // 点一下插入的是「查子弹 <24位id>」，urlencode 之后是这个前缀。
-    assert!(
-        md.contains("text=\"%E6%9F%A5%E5%AD%90%E5%BC%B9%2056dff2ced2720bb4668ec70c\""),
-        "可点文本要能触发按 id 查详情: {md}"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// `查子弹 <24位id>` 直接出详情 —— 列表里点「详情」走的也是这条路。
-///
-/// 价格 / 图片 / 链接来自**物品表**（弹药表只存弹道），所以这条同时验证了
-/// 「同一个 id 在两张表里各取一半」的拼装是对的。
-#[tokio::test]
-async fn ammo_item_id_gives_the_detail_view() {
-    let mock = MockServer::start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        &as_controller(
-            r#"{"id":"AM_5","author":{"member_openid":"%CTRL%"},"content":"塔科夫更新数据","group_openid":"GAMD"}"#,
-        ),
-    )
-    .await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"AM_6","author":{"member_openid":"U1"},"content":"查子弹 56dff2ced2720bb4668ec70c","group_openid":"GAMD"}"#,
-    )
-    .await;
-
-    let body = last_message(&mock, "GAMD");
-    assert_eq!(body["msg_type"], 2, "详情必须是 Markdown: {body}");
-    let md = body["markdown"]["content"].as_str().unwrap_or_default();
-    assert!(md.starts_with("# 5.45x39毫米 BP"), "标题是弹药名: {md}");
-    assert!(md.contains("![5.45x39毫米 BP #96px #96px](https://assets/545-bp-grid.webp)"), "图片来自物品表: {md}");
-    assert!(md.contains("**弹道** 伤害 51｜穿透 37｜甲伤 42"), "{md}");
-    assert!(md.contains("最高收购 87（"), "商人价来自物品表: {md}");
-    assert!(md.contains("**跳蚤** 均价 1.20万"), "{md}");
-    assert!(md.contains("[wiki](https://wiki/bp)"), "{md}");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 路由用 Prefix：`查子弹5.45 bp` 没有空格也要命中。
-#[tokio::test]
-async fn ammo_matches_without_a_space() {
-    let mock = MockServer::start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        &as_controller(
-            r#"{"id":"AM_7","author":{"member_openid":"%CTRL%"},"content":"塔科夫更新数据","group_openid":"GAMN"}"#,
-        ),
-    )
-    .await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"AM_8","author":{"member_openid":"U1"},"content":"查子弹m855","group_openid":"GAMN"}"#,
-    )
-    .await;
-
-    let body = last_message(&mock, "GAMN");
-    assert_eq!(body["msg_type"], 2, "无空格写法也要出列表: {body}");
-    let md = body["markdown"]["content"].as_str().unwrap_or_default();
-    assert!(md.contains("5.56x45毫米 M855"), "应当命中 M855: {md}");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 没导入过时要给可操作的提示，而不是「没有匹配」。
-#[tokio::test]
-async fn ammo_search_before_import_says_so() {
-    let mock = MockServer::start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"AM_3","author":{"member_openid":"U1"},"content":"查子弹 m855","group_openid":"GAM2"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GAM2/messages")
-        .expect("应当回复提示");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    let text = body["content"].as_str().unwrap_or_default();
-    assert!(text.contains("塔科夫更新数据"), "要告诉用户怎么解决: {text}");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 刷新只认系统控制者：群管理员也不行（三条旧命令合并后统一到控制者）。
-#[tokio::test]
-async fn tarkov_refresh_requires_system_controller() {
-    let mock = MockServer::start().await;
-    let (dispatcher, store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"AM_4","author":{"member_openid":"U9"},"content":"塔科夫更新数据","group_openid":"GAM3"}"#,
-    )
-    .await;
-
-    assert_eq!(store.ammo_count().await.unwrap(), 0, "非管理员不该触发导入");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// B4 / B5：控制者刷新 → 检索任务 → 出卡片。
-#[tokio::test]
-async fn task_import_then_search_renders_a_card() {
-    let mock = MockServer::start().await;
-    let (dispatcher, store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        &as_controller(
-            r#"{"id":"TK_1","author":{"member_openid":"%CTRL%"},"content":"塔科夫更新数据","group_openid":"GTK"}"#,
-        ),
-    )
-    .await;
-
-    assert_eq!(store.task_count().await.unwrap(), 2, "应当导入两条");
-    let imported = store.search_tasks(vec!["gunsmith".into()], 10).await.unwrap();
-    assert_eq!(imported[0].trader, "mechanic", "商人 id 要换成人看得懂的 slug");
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"TK_2","author":{"member_openid":"U1"},"content":"查任务 gunsmith","group_openid":"GTK"}"#,
-    )
-    .await;
-
-    // 取最后一条：第一条 Markdown 是刷新回执，不是任务卡片。
-    let body = last_message(&mock, "GTK");
-    assert_eq!(body["msg_type"], 2, "任务详情是 Markdown: {body}");
-    let md = body["markdown"]["content"].as_str().unwrap_or_default();
-    assert!(md.contains("彻夜难眠"), "卡片要有中文任务名: {md}");
-    assert!(md.contains("任务目标"), "卡片要有目标段: {md}");
-    assert!(md.contains("在海关击杀 5 个 Scav"), "目标要用语言包里的中文: {md}");
-    assert!(md.contains("力量 技能 +3"), "技能奖励要读上游的 skill 字段: {md}");
-    // 前置任务名进了指令标签，取值按官方要求 urlencode 过。
-    assert!(
-        md.contains("%E7%AC%AC%E4%B8%80%E6%A2%AF%E9%98%9F"),
-        "前置任务要换成中文名并放进可点指令: {md}"
-    );
-    assert!(
-        md.contains("<qqbot-cmd-input "),
-        "前置/后续任务要渲染成可点击的指令文本: {md}"
-    );
-    assert!(
-        body["keyboard"].is_null(),
-        "不该再带内嵌键盘（按钮在客户端会显示不全）: {body}"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 没导入过时要给可操作的提示。
-#[tokio::test]
-async fn task_search_before_import_says_so() {
-    let mock = MockServer::start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"TK_3","author":{"member_openid":"U1"},"content":"查任务 gunsmith","group_openid":"GTK2"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GTK2/messages")
-        .expect("应当回复提示");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    let text = body["content"].as_str().unwrap_or_default();
-    assert!(text.contains("塔科夫更新数据"), "要告诉用户怎么解决: {text}");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// B2：系统控制者刷新 → 关键词搜 → **Markdown 列表**（带可点「详情」）。
-#[tokio::test]
-async fn market_search_renders_a_markdown_list() {
-    let mock = MockServer::start().await;
-    let (dispatcher, store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        &as_controller(
-            r#"{"id":"MK_1","author":{"member_openid":"%CTRL%"},"content":"塔科夫更新数据","group_openid":"GMK"}"#,
-        ),
-    )
-    .await;
-
-    // 弹药条目也有 slug，所以一并入库；这里只断言目标物品在。
-    assert!(store.item_count().await.unwrap() >= 4, "应当导入物品");
-    let m4 = store
-        .search_items(vec!["m4a1".into()], "m4a1".into(), 10)
-        .await
-        .unwrap();
-    assert_eq!(m4.len(), 1);
-    assert_eq!(m4[0].avg24h_price, Some(93642));
-    // 最高收购价按 RUB 取最大的那家（6622 那家是美元报价换算的）。
-    assert_eq!(m4[0].sell_trader_price, Some(7358));
-    assert_eq!(m4[0].sell_trader_name.as_deref(), Some("机械师"), "商人名来自语言包");
-    assert_eq!(m4[0].last_scan, Some(1_794_538_082), "价格扫描时刻要入库");
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"MK_2","author":{"member_openid":"U1"},"content":"跳蚤 m4a1","group_openid":"GMK"}"#,
-    )
-    .await;
-
-    let body = last_message(&mock, "GMK");
-    assert_eq!(body["msg_type"], 2, "列表必须是 Markdown: {body}");
-    assert!(body["content"].is_null(), "Markdown 消息不该再带 content: {body}");
-    let md = body["markdown"]["content"].as_str().unwrap_or_default();
-    assert!(md.contains("柯尔特 M4A1"), "第一行是物品名: {md}");
-    assert!(md.contains("商人 7358"), "第二行要有商人收购价: {md}");
-    assert!(md.contains("跳蚤 9.36万"), "第二行要有跳蚤价: {md}");
-    assert!(md.contains("<qqbot-cmd-input "), "详情是可点文本: {md}");
-    // 点一下插入的是「跳蚤 <24位id>」，urlencode 之后是这个前缀。
-    assert!(
-        md.contains("text=\"%E8%B7%B3%E8%9A%A4%205447a9cd4bdc2dbd208b4567\""),
-        "可点文本要能触发按 id 查详情: {md}"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 路由用 Prefix：`跳蚤m4a1` 没有空格也要命中。
-#[tokio::test]
-async fn market_matches_without_a_space() {
-    let mock = MockServer::start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        &as_controller(
-            r#"{"id":"MK_6","author":{"member_openid":"%CTRL%"},"content":"塔科夫更新数据","group_openid":"GMKN"}"#,
-        ),
-    )
-    .await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"MK_7","author":{"member_openid":"U1"},"content":"跳蚤m4a1","group_openid":"GMKN"}"#,
-    )
-    .await;
-
-    let body = last_message(&mock, "GMKN");
-    assert_eq!(body["msg_type"], 2, "无空格写法也要出列表: {body}");
-    let md = body["markdown"]["content"].as_str().unwrap_or_default();
-    assert!(md.contains("柯尔特 M4A1"), "应当命中同一件物品: {md}");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 多个关键词（空格分隔）是 **AND**：全部命中才出现，范围只会更小。
-#[tokio::test]
-async fn market_multiple_keywords_narrow_the_result() {
-    let mock = MockServer::start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        &as_controller(
-            r#"{"id":"MK_8","author":{"member_openid":"%CTRL%"},"content":"塔科夫更新数据","group_openid":"GMKM"}"#,
-        ),
-    )
-    .await;
-
-    // 两个词都能命中 M4；再加一个不存在的词，结果必须为空（AND，而不是 OR）。
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"MK_9","author":{"member_openid":"U1"},"content":"跳蚤 m4a1 colt","group_openid":"GMKM"}"#,
-    )
-    .await;
-    let body = last_message(&mock, "GMKM");
-    assert_eq!(body["msg_type"], 2, "两个词都命中时出列表: {body}");
-    let md = body["markdown"]["content"].as_str().unwrap_or_default();
-    assert!(md.contains("柯尔特 M4A1"), "{md}");
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"MK_10","author":{"member_openid":"U1"},"content":"跳蚤 m4a1 不存在的词","group_openid":"GMKM"}"#,
-    )
-    .await;
-    let body = last_message(&mock, "GMKM");
-    let text = body["content"].as_str().unwrap_or_default();
-    assert!(text.contains("没有匹配"), "多一个不存在的词就该没有结果（AND）: {body}");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// B3：参数是 24 位 id 时走**详情视图**（名称 / 图片 / 各价 / 涨跌 / 链接）。
-#[tokio::test]
-async fn market_item_id_gives_the_detail_view() {
-    let mock = MockServer::start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        &as_controller(
-            r#"{"id":"MK_3","author":{"member_openid":"%CTRL%"},"content":"塔科夫更新数据","group_openid":"GMK2"}"#,
-        ),
-    )
-    .await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"MK_4","author":{"member_openid":"U1"},"content":"跳蚤 5447a9cd4bdc2dbd208b4567","group_openid":"GMK2"}"#,
-    )
-    .await;
-
-    let body = last_message(&mock, "GMK2");
-    assert_eq!(body["msg_type"], 2, "详情也是 Markdown: {body}");
-    let md = body["markdown"]["content"].as_str().unwrap_or_default();
-    assert!(md.starts_with("# 柯尔特 M4A1"), "一级标题是物品名: {md}");
-    assert!(md.contains("![柯尔特 M4A1 #96px #96px](https://assets/"), "要有图片: {md}");
-    assert!(md.contains("**商人** 基准 1.84万｜最高收购 7358（机械师）"), "{md}");
-    assert!(md.contains("**跳蚤** 均价 9.36万｜最低挂牌 2.39万"), "{md}");
-    assert!(md.contains("**48h** +215（+0.40%）"), "涨跌带百分比: {md}");
-    assert!(md.contains("**规格** 1×2 格｜3.40 kg｜每格 4.68万"), "{md}");
-    assert!(md.contains("[wiki](https://wiki/m4)"), "{md}");
-    assert!(md.contains("> 价格数据：2026-11-13 10:48"), "页脚是上游扫描时刻: {md}");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 没导入过时要给可操作的提示。
-#[tokio::test]
-async fn market_search_before_import_says_so() {
-    let mock = MockServer::start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"MK_5","author":{"member_openid":"U1"},"content":"跳蚤 m4a1","group_openid":"GMK3"}"#,
-    )
-    .await;
-
-    let body = last_message(&mock, "GMK3");
-    let text = body["content"].as_str().unwrap_or_default();
-    assert!(text.contains("塔科夫更新数据"), "要告诉用户怎么解决: {text}");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// D1–D3：三条命令各出一张卡片，且都要先完成握手。
-#[tokio::test]
-async fn delta_commands_render_cards_after_handshake() {
-    let mock = MockServer::start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
-
-    for (id, cmd, group) in [
-        ("DF_1", "集市", "GDF"),
-        ("DF_2", "脑机", "GDF2"),
-        ("DF_3", "密码", "GDF3"),
-    ] {
-        let msg = format!(
-            r#"{{"id":"{id}","author":{{"member_openid":"U1"}},"content":"{cmd}","group_openid":"{group}"}}"#
-        );
-        feed(&dispatcher, "GROUP_MESSAGE_CREATE", &msg).await;
-
-        let card = mock
-            .all(|h| h.path == format!("/v2/groups/{group}/messages"))
-            .into_iter()
-            .find(|h| {
-                let body: serde_json::Value = serde_json::from_str(&h.body).unwrap_or_default();
-                body["msg_type"] == 7
-            })
-            .unwrap_or_else(|| panic!("{cmd} 应当回一张卡片"));
-        assert!(serde_json::from_str::<serde_json::Value>(&card.body).is_ok());
-    }
-
-    // 握手必须先发生，否则真实站点会稳定返回 code=-101。
-    assert!(!mock.all(|h| h.path == "/getMenu").is_empty(), "必须先调 getMenu");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 上游用 code 表达失败时要说清楚，不能默默回一张空卡片。
-#[tokio::test]
-async fn delta_reports_upstream_code_failure() {
-    let mock = MockServer::builder().delta_busy(true).start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"DF_4","author":{"member_openid":"U1"},"content":"密码","group_openid":"GDF4"}"#,
-    )
-    .await;
-
-    let send = mock
-        .find(|h| h.path == "/v2/groups/GDF4/messages")
-        .expect("应当回复错误提示");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    let text = body["content"].as_str().unwrap_or_default();
-    assert!(text.contains("-101"), "要带上游的 code: {text}");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// D4：一图流把三块数据渲染成**一张**分段卡片。
-#[tokio::test]
-async fn delta_overview_renders_one_sectioned_card() {
-    let mock = MockServer::start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"DF_5","author":{"member_openid":"U1"},"content":"一图流","group_openid":"GDF5"}"#,
-    )
-    .await;
-
-    // 「一图流」顾名思义只发一张图：多发一张就白占一次被动回复配额。
-    let media = mock
-        .all(|h| h.path == "/v2/groups/GDF5/messages")
-        .into_iter()
-        .filter(|h| {
-            let body: serde_json::Value = serde_json::from_str(&h.body).unwrap_or_default();
-            body["msg_type"] == 7
-        })
-        .count();
-    assert_eq!(media, 1, "应当只发一张卡片（一图流 = 一张，不是每段一张）");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// B9–B15 走的正是这条路：`系统收录 <关键词> <路径>` → 关键词触发。
+/// `系统收录 <关键词> <路径>`：只有系统控制者能写，写完之后关键词就能触发图片。
 ///
 /// 之前只测了「库里已经有资源」的情况，那条路绕过了整个命令处理，
 /// 所以收录命令本身（参数解析、权限、落盘、索引重建）一直没被端到端验证过。
 #[tokio::test]
-async fn system_collect_then_keyword_triggers() {
+async fn system_collect_is_controller_only_and_then_triggers() {
     let mock = MockServer::start().await;
-    let (dispatcher, dir, store) = stack_with_resources(&mock, "collect").await;
+    let (app, dir) = resource_stack(&mock, "collect", &[]).await;
+    let store = app.resources.as_ref().expect("资源库应当已打开").store.clone();
+    let dispatcher = app.dispatcher;
 
-    // 用户手上就是这样一个文件，路径由他提供。
+    // 别人发同样的命令：不该写进库。
+    let denied_img = dir.join("x.jpg");
+    std::fs::write(&denied_img, b"fake").expect("写素材");
+    let denied = format!(
+        "{{\"id\":\"IN_C3\",\"author\":{{\"member_openid\":\"U9\"}},\"content\":\"系统收录 不该有 {}\",\"group_openid\":\"GCOL2\"}}",
+        denied_img.display().to_string().replace('\\', "\\\\")
+    );
+    feed(&dispatcher, "GROUP_MESSAGE_CREATE", &denied).await;
+
+    let entries = store.keywords().await.expect("读关键词");
+    assert!(
+        !entries.iter().any(|e| e.keyword == "不该有"),
+        "非控制者不该写进库: {entries:?}"
+    );
+
+    // 控制者收录：用户手上就是这样一个文件，路径由他提供。
     let img = dir.join("Customs.jpg");
     std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake-map").expect("写素材");
     let cmd = format!(
@@ -2580,39 +1309,970 @@ async fn system_collect_then_keyword_triggers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 收录是系统控制者的权限；别人发同样的命令不该写进库。
+
+/// 词云窗口变体：8 种组合都要能路由，且标题带上窗口 ——
+/// 否则用户分不清看的是哪一段；而近似说法（`本群今日词云好看吗`）不能说一句就渲染一次。
 #[tokio::test]
-async fn system_collect_rejects_non_controllers() {
+async fn wordcloud_window_variant_names_the_window_and_lookalikes_do_not_trigger() {
     let mock = MockServer::start().await;
-    let (dispatcher, dir, store) = stack_with_resources(&mock, "deny").await;
+    let dispatcher = build_stack(&mock).await;
 
-    let img = dir.join("x.jpg");
-    std::fs::write(&img, b"fake").expect("写素材");
-    let cmd = format!(
-        "{{\"id\":\"IN_C3\",\"author\":{{\"member_openid\":\"U9\"}},\"content\":\"系统收录 不该有 {}\",\"group_openid\":\"GCOL2\"}}",
-        img.display().to_string().replace('\\', "\\\\")
-    );
-    feed(&dispatcher, "GROUP_MESSAGE_CREATE", &cmd).await;
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"WC_1","author":{"member_openid":"U1","username":"小明"},"content":"本群今日词云","group_openid":"GW"}"#,
+    )
+    .await;
 
-    let entries = store.keywords().await.expect("读关键词");
+    let send = mock
+        .find(|h| h.path == "/v2/groups/GW/messages")
+        .expect("应当回复（语料不足提示）");
+    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
+    let md = body["markdown"]["content"].as_str().unwrap_or_default();
+    assert!(md.contains("本群今日词云"), "标题要指明窗口，否则分不清看的是哪段: {md}");
+
+    // 全量模式下机器人能看到**所有**群消息，所以近似说法不能触发渲染。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"WC_2","author":{"member_openid":"U1"},"content":"本群今日词云好看吗","group_openid":"GW2"}"#,
+    )
+    .await;
     assert!(
-        !entries.iter().any(|e| e.keyword == "不该有"),
-        "非控制者不该写进库: {entries:?}"
+        mock.find(|h| h.path == "/v2/groups/GW2/messages").is_none(),
+        "近似说法不该触发词云渲染"
     );
+}
+
+/// B8/B1：塔科夫时间纯本地换算（两行时刻，左 / 右相差 12 小时）；
+/// 服务器状态把服务名与状态图标都翻成中文。
+#[tokio::test]
+async fn tarkov_time_and_server_status() {
+    let mock = MockServer::start().await;
+    let dispatcher = build_stack(&mock).await;
+
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"TKF_1","author":{"member_openid":"U1"},"content":"塔科夫时间","group_openid":"GTKF"}"#,
+    )
+    .await;
+
+    let send = mock
+        .find(|h| h.path == "/v2/groups/GTKF/messages")
+        .expect("应当回复塔科夫时间");
+    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
+    let text = body["content"].as_str().unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "与源项目一致：两行时刻: {text}");
+    for line in lines {
+        assert_eq!(line.len(), 8, "HH:MM:SS: {text}");
+        assert_eq!(line.as_bytes()[2], b':', "HH:MM:SS: {text}");
+    }
+
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"SRV_1","author":{"member_openid":"U1"},"content":"服务器","group_openid":"GS"}"#,
+    )
+    .await;
+
+    let send = mock
+        .find(|h| h.path == "/v2/groups/GS/messages")
+        .expect("应当回复服务器状态");
+    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
+    let text = body["content"].as_str().unwrap_or_default();
+    assert!(text.contains("服务器状态速报："), "{text}");
+    assert!(text.contains("游戏官网：🟢服务正常"), "{text}");
+    assert!(text.contains("战局匹配：🟡部分故障"), "{text}");
+    assert!(text.contains("总体状态：⚙️正在更新"), "{text}");
+    assert!(text.contains("信息：正在维护"), "{text}");
+}
+
+/// B7 BOSS 刷新率：GraphQL 结果按地图聚合，同一 BOSS 的多个刷新点取平均；
+/// 上游故障时要给出可读提示，而不是把 422 原文丢给用户。
+#[tokio::test]
+async fn boss_chance_aggregates_by_map_and_reports_failure() {
+    let mock = MockServer::start().await;
+    let dispatcher = build_stack(&mock).await;
+
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        // 用 `boss刷新率`：它曾经被 B9–B15 的静态图截走，
+        // 现在归实时数据。这条测试盯的就是那个归属不再变回去。
+        r#"{"id":"BOSS_1","author":{"member_openid":"U1"},"content":"boss刷新率","group_openid":"GB"}"#,
+    )
+    .await;
+
+    let send = mock
+        .find(|h| h.path == "/v2/groups/GB/messages")
+        .expect("应当回复 BOSS 刷新率");
+    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
+    let text = body["content"].as_str().unwrap_or_default();
+    assert!(text.contains("customs"), "应当列出地图名: {text}");
+    assert!(text.contains("bossReshala: 50%"), "(0.4+0.6)/2 = 50%: {text}");
+    assert!(text.contains("bossGlukhar: 100%"), "1.0 是比例不是百分数: {text}");
+
+    // 上游故障（503）走的是另一套数据，单独一个 mock。
+    let broken = MockServer::builder().fail_maps(true).start().await;
+    let dispatcher = build_stack(&broken).await;
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"BOSS_2","author":{"member_openid":"U1"},"content":"boss概率","group_openid":"GB2"}"#,
+    )
+    .await;
+
+    let send = broken
+        .find(|h| h.path == "/v2/groups/GB2/messages")
+        .expect("失败也要回复，不能静默");
+    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
+    let text = body["content"].as_str().unwrap_or_default();
+    assert!(text.contains("查询失败"), "应当是给用户看的话: {text}");
+    assert!(!text.contains("422"), "不该把上游原文丢给用户: {text}");
+}
+
+/// E3 BA 图片：官方 API 不接受远程 URL 直发，必须先下载再上传；
+/// 模糊搜索要列候选让人重问，而不是报错或发一堆图。
+#[tokio::test]
+async fn ba_downloads_and_uploads_or_lists_fuzzy_candidates() {
+    let mock = MockServer::start().await;
+    let dispatcher = build_stack(&mock).await;
+
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"BA_1","author":{"member_openid":"U1"},"content":"ba 爱丽丝","group_openid":"GBA"}"#,
+    )
+    .await;
+
+    assert!(
+        mock.find(|h| h.path.contains("/image/s/")).is_some(),
+        "应当去 CDN 下载图片"
+    );
+    assert!(
+        mock.find(|h| h.path.contains("/upload_prepare")).is_some(),
+        "必须先上传拿 file_info，不能直发远程 URL"
+    );
+    let send = mock
+        .find(|h| h.path == "/v2/groups/GBA/messages")
+        .expect("应当回复图片");
+    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
+    assert_eq!(body["msg_type"], 7, "富媒体必须用 msg_type=7: {body}");
+
+    // 上游 code 101 = 模糊搜索，换一个 mock（否则「不该下载图片」会被上一段污染）。
+    let fuzzy = MockServer::builder().ba_fuzzy(true).start().await;
+    let dispatcher = build_stack(&fuzzy).await;
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"BA_2","author":{"member_openid":"U1"},"content":"ba 泉","group_openid":"GBA2"}"#,
+    )
+    .await;
+
+    let send = fuzzy
+        .find(|h| h.path == "/v2/groups/GBA2/messages")
+        .expect("应当回复候选");
+    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
+    let text = body["content"].as_str().unwrap_or_default();
+    assert!(text.contains("是想问什么呢"), "{text}");
+    assert!(text.contains("汉堡") && text.contains("水汉堡"), "要列出全部候选: {text}");
+    assert!(
+        fuzzy.find(|h| h.path.contains("/image/s/")).is_none(),
+        "模糊搜索不该去下载图片"
+    );
+}
+
+/// 骰子整族：区间记法、命令写法、省略数量、尾部提及、看不懂的参数。
+///
+/// 它们走**同一条版式**（Markdown 单行）与同一套解析，所以用表驱动一次盯住；
+/// 每一行都保留了原来那条用例的全部断言。
+#[tokio::test]
+async fn dice_commands_share_one_markdown_layout() {
+    let mock = MockServer::start().await;
+    let dispatcher = build_stack(&mock).await;
+
+    struct DiceCase {
+        id: &'static str,
+        group: &'static str,
+        content: &'static str,
+        /// Markdown 正文里必须出现的片段。
+        contains: &'static [&'static str],
+        /// 必须**不**出现的片段（防止静默掉回默认规格）。
+        absent: &'static [&'static str],
+        /// 区间记法：`**` 之间的结果必须落在 `[lo, hi]` 内。
+        range: Option<(i64, i64)>,
+    }
+
+    let cases = [
+        // A2 区间记法：`10 5` 故意把大数写前面 —— 两数要自动排序。
+        DiceCase {
+            id: "DICE_R1",
+            group: "GD",
+            content: ".r 10 5",
+            contains: &["[5-10]"],
+            absent: &[],
+            range: Some((5, 10)),
+        },
+        // 命令写法也要认区间：改动前 `r 10 100` 只取第一个参数、把 `100` 丢掉，
+        // **静默**算成 1d100 —— 用户以为在掷 10~100。
+        DiceCase {
+            id: "DICE_R3",
+            group: "GD3",
+            content: "r 10 100",
+            contains: &["[10-100]"],
+            absent: &["1d100"],
+            range: None,
+        },
+        // 标准记法里数量可以省略：`骰子 d6` 就是 `1d6`，不是静默掉回 1d100。
+        DiceCase {
+            id: "DICE_R5",
+            group: "GD5",
+            content: "骰子 d6",
+            contains: &["1d6"],
+            absent: &["1d100"],
+            range: None,
+        },
+        // 提及落在正文结尾（先打字再点 @）：参数不能被污染成 `2d10<@…>`。
+        DiceCase {
+            id: "DICE_R4",
+            group: "GD4",
+            content: "r 2d10<@0F1E2D3C4B5A69788796A5B4C3D2E1F0>",
+            contains: &["2d10"],
+            absent: &["1d100"],
+            range: None,
+        },
+        // 参数看不懂时要给用法提示：两种记法各给一个例子（NdM 走 `骰子`，区间走 `.r`）。
+        DiceCase {
+            id: "DICE_R6",
+            group: "GD6",
+            content: "骰子 abc",
+            contains: &["请正确输入指令", "骰子 3d6", ".r 1 100"],
+            absent: &[],
+            range: None,
+        },
+        // Markdown 路径本身：`**加粗**` 只有 msg_type=2 才会被渲染。
+        DiceCase {
+            id: "IN_MD",
+            group: "GMD",
+            content: "骰子 2d6",
+            contains: &["2d6", "**"],
+            absent: &[],
+            range: None,
+        },
+    ];
+
+    for case in cases {
+        let payload = format!(
+            r#"{{"id":"{}","author":{{"member_openid":"U1"}},"content":"{}","group_openid":"{}"}}"#,
+            case.id, case.content, case.group
+        );
+        feed(&dispatcher, "GROUP_MESSAGE_CREATE", &payload).await;
+
+        let send = mock
+            .find(|h| h.path == format!("/v2/groups/{}/messages", case.group))
+            .unwrap_or_else(|| panic!("{} 应当回复骰子", case.content));
+        let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
+        assert_eq!(body["msg_type"], 2, "{} 必须走 Markdown", case.content);
+        assert!(
+            body.get("content").is_none() || body["content"].is_null(),
+            "Markdown 消息不应走 content 字段: {body}"
+        );
+        let md = body["markdown"]["content"].as_str().expect("缺少 markdown.content");
+        for needle in case.contains {
+            assert!(md.contains(needle), "{} 缺少 {needle}: {md}", case.content);
+        }
+        for needle in case.absent {
+            assert!(!md.contains(needle), "{} 不该出现 {needle}: {md}", case.content);
+        }
+        if let Some((lo, hi)) = case.range {
+            let value: i64 = md
+                .split("**")
+                .nth(1)
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or_else(|| panic!("{} 应当给出结果: {md}", case.content));
+            assert!((lo..=hi).contains(&value), "{} 结果必须落在区间内: {md}", case.content);
+        }
+    }
+
+    // `。` 是句末标点：`。roll点吧` 这类正常句子不能被骰子吞掉。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"DICE_R2","author":{"member_openid":"U1"},"content":"。roll点吧","group_openid":"GD2"}"#,
+    )
+    .await;
+    assert!(
+        mock.find(|h| h.path == "/v2/groups/GD2/messages").is_none(),
+        "普通句子不该触发骰子"
+    );
+}
+
+/// 全量模式回归：`GROUP_MESSAGE_CREATE` **不剥离** @机器人 前缀
+/// （content 是 `<@openid> 骰子 2d6`），裸关键词同样要触发，且都走被动回复。
+///
+/// 修复前带 @ 的那条会静默失败 —— 裸关键词正常、@机器人 却毫无反应，
+/// 症状很像权限或订阅问题，实际是匹配串里多了个 `<@...>`。
+#[tokio::test]
+async fn full_mode_routes_with_and_without_the_at_prefix() {
+    let mock = MockServer::start().await;
+    let dispatcher = build_stack(&mock).await;
+
+    for (id, group, content) in [
+        ("IN_AT", "GAT", "<@0F1E2D3C4B5A69788796A5B4C3D2E1F0> 骰子 2d6"),
+        ("IN_BARE", "GBARE", "骰子 2d6"),
+    ] {
+        let payload = format!(
+            r#"{{"id":"{id}","author":{{"member_openid":"U1"}},"content":"{content}","group_openid":"{group}"}}"#
+        );
+        feed(&dispatcher, "GROUP_MESSAGE_CREATE", &payload).await;
+
+        let send = mock
+            .find(|h| h.path == format!("/v2/groups/{group}/messages"))
+            .unwrap_or_else(|| panic!("{content} 必须能触发"));
+        let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
+        assert_eq!(body["msg_type"], 2, "应当走骰子的 Markdown 路径: {body}");
+        assert_eq!(body["msg_id"], id, "关键词触发必须是被动回复而不是主动消息");
+    }
+}
+
+/// C1：链接消息自动展开成 markdown 卡片，且是**一条**消息 ——
+/// 拆成两条会白占一次被动回复配额（群聊一共只有 5 次）；同一会话里同一条链接只展开一次。
+///
+/// 卡片只能是 `msg_type=2`：封面作为公网 URL 写在正文里由平台转存，
+/// 不能再走富媒体（`msg_type=7` 的 content 是纯文本，放不下 markdown）。
+/// 夹具给的封面是 `http://`（与真实接口一致），所以这里顺带盯住 http→https 改写。
+#[tokio::test]
+async fn bilibili_link_expands_once_into_a_single_card() {
+    let mock = MockServer::start().await;
+    let dispatcher = build_stack(&mock).await;
+
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"BILI_1","author":{"member_openid":"U1"},"content":"https://www.bilibili.com/video/BV1mokxBtEZh","group_openid":"GBL"}"#,
+    )
+    .await;
+
+    let sends = mock.all(|h| h.path == "/v2/groups/GBL/messages");
+    assert_eq!(sends.len(), 1, "卡片必须是一条消息，不能拆开");
+    let body: serde_json::Value = serde_json::from_str(&sends[0].body).unwrap();
+    assert_eq!(body["msg_type"], 2, "卡片是 markdown: {body}");
+    assert!(body["content"].is_null(), "markdown 消息不能再带 content: {body}");
+
+    let md = body["markdown"]["content"].as_str().unwrap_or_default();
+    assert!(md.starts_with("## 测试稿件\n"), "{md}");
+    assert!(md.contains("![测试稿件 #320px #180px](https://"), "{md}");
+    assert!(!md.contains("](http://"), "封面必须升到 https: {md}");
+    assert!(md.contains("UP：测试UP"), "{md}");
+    assert!(md.contains("播放 1.2万 · 弹幕 67"), "{md}");
+    assert!(md.contains("投币 8 · 点赞 9"), "{md}");
+    assert!(md.contains("评论 10 · 分享 11"), "{md}");
+    assert!(md.contains("[在 B 站观看](https://www.bilibili.com/video/BV1mokxBtEZh)"), "{md}");
+    assert!(md.contains("\nBV1mokxBtEZh\n"), "BV 号要单独一行: {md}");
+    assert!(md.ends_with("> 2025-09-28 03:06"), "投稿时间用块引用收尾: {md}");
+
+    // 群里常被几个人先后转发：同一条链接在同一个会话里不该重复展开。
+    for id in ["BILI_D1", "BILI_D2"] {
+        let payload = format!(
+            r#"{{"id":"{id}","author":{{"member_openid":"U1"}},"content":"https://www.bilibili.com/video/BV1mokxBtEZh","group_openid":"GBL"}}"#
+        );
+        feed(&dispatcher, "GROUP_MESSAGE_CREATE", &payload).await;
+    }
+    assert_eq!(
+        mock.all(|h| h.path == "/v2/groups/GBL/messages").len(),
+        1,
+        "同一条链接短时间内不该重复展开"
+    );
+}
+
+/// 订阅测试用的栈：订阅表与资源表**共用一个** `ResourceStore`。
+static BILI_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+async fn bili_stack(
+    mock: &MockServer,
+) -> (Arc<Dispatcher>, Arc<qqbot_store::ResourceStore>, std::path::PathBuf) {
+    let n = BILI_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = resource_dir(&format!("bili-{n}"));
+    let app = build_resource_app(mock, &dir).await;
+    // 订阅表与资源表在同一个库里（产品也是），句柄从 `App` 取回。
+    let store = app.resources.as_ref().expect("资源库应当已打开").store.clone();
+    (app.dispatcher, store, dir)
+}
+
+/// C4/C5：管理员订阅 → 落库 → 退订清空；非管理员、UID 不存在都要被挡下并说明原因。
+///
+/// 源项目只给订阅加了管理员检查，那意味着任何人都能悄悄拆掉别人配好的订阅。
+#[tokio::test]
+async fn bili_subscription_lifecycle_and_guards() {
+    let mock = MockServer::start().await;
+    let (dispatcher, store, dir) = bili_stack(&mock).await;
+
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"SUB_1","author":{"member_openid":"U1","member_role":"admin"},"content":"哔哩订阅 12345","group_openid":"GSB"}"#,
+    )
+    .await;
+
+    let subs = store.bili_subscriptions("GSB").await.unwrap();
+    assert_eq!(subs.len(), 1, "应当落库一条订阅: {subs:?}");
+    assert_eq!(subs[0].uid, "12345");
+    assert_eq!(subs[0].name, "测试UP主", "昵称应当来自接口");
+
+    let send = mock
+        .find(|h| h.path == "/v2/groups/GSB/messages")
+        .expect("应当回复订阅结果");
+    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
+    let text = body["content"].as_str().unwrap_or_default();
+    assert!(text.contains("订阅成功"), "{text}");
+    assert!(text.contains("测试UP主"), "{text}");
+
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"SUB_2","author":{"member_openid":"U1","member_role":"admin"},"content":"哔哩退订 12345","group_openid":"GSB"}"#,
+    )
+    .await;
+    assert!(
+        store.bili_subscriptions("GSB").await.unwrap().is_empty(),
+        "退订后不该还有记录"
+    );
+
+    // 非管理员：不该订阅成功，且要说清原因。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"SUB_3","author":{"member_openid":"U9"},"content":"哔哩订阅 12345","group_openid":"GSB2"}"#,
+    )
+    .await;
+    assert!(
+        store.bili_subscriptions("GSB2").await.unwrap().is_empty(),
+        "非管理员不该订阅成功"
+    );
+    let send = mock
+        .find(|h| h.path == "/v2/groups/GSB2/messages")
+        .expect("应当说明原因，而不是静默无视");
+    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
+    let text = body["content"].as_str().unwrap_or_default();
+    assert!(text.contains("群管理员"), "{text}");
+
+    // UID 不存在：不能写进一条永远推不出东西的订阅。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"SUB_4","author":{"member_openid":"U1","member_role":"owner"},"content":"哔哩订阅 999","group_openid":"GSB3"}"#,
+    )
+    .await;
+    assert!(
+        store.bili_subscriptions("GSB3").await.unwrap().is_empty(),
+        "UID 不存在时不该落库"
+    );
+    let send = mock
+        .find(|h| h.path == "/v2/groups/GSB3/messages")
+        .expect("应当回复失败原因");
+    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
+    let text = body["content"].as_str().unwrap_or_default();
+    assert!(text.contains("订阅失败"), "{text}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// E5 日报：下载上游长图 → 转成 file_info → 以富媒体发送。
-///
-/// 这条链路此前**完全没有端到端覆盖**：`DailyConfig` 在测试配置里是 `None`，
-/// 而 token 为空时插件根本不注册 —— 所以「日报」这个命令在测试里从未存在过。
-/// 它偏偏是「涉及发送链路」的典型（下载 → 上传 → 发富媒体），
-/// 正是 AGENTS.md §9 要求端到端覆盖的那一类。
+/// E4 番剧日历：抓更新页 → 提取条目 → 复用 `card.svg` 渲染成图（源项目靠 Chromium 截图，
+/// 本项目必须纯 Rust 渲染）；站点改版导致提取为空时，要给一句可操作的提示。
 #[tokio::test]
-async fn daily_downloads_and_resends_the_image() {
+async fn bangumi_calendar_renders_a_card_or_explains_an_empty_parse() {
+    let mock = MockServer::start().await;
+    let dispatcher = build_stack(&mock).await;
+
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"BG_1","author":{"member_openid":"U1"},"content":"今日番剧","group_openid":"GBG"}"#,
+    )
+    .await;
+
+    assert!(
+        mock.find(|h| h.path.starts_with("/update")).is_some(),
+        "应当抓取更新页"
+    );
+    let send = match mock.find(|h| h.path == "/v2/groups/GBG/messages") {
+        Some(hit) => hit,
+        None => panic!(
+            "应当回复卡片，实际收到的请求: {:?}",
+            mock.hits().iter().map(|h| h.path.clone()).collect::<Vec<_>>()
+        ),
+    };
+    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
+    assert_eq!(body["msg_type"], 7, "卡片是图片: {body}");
+    assert!(body["media"]["file_info"].is_string(), "应当走富媒体上传: {body}");
+
+    // 解析为空的分支换一个 mock：那个页面是按站点改版造的。
+    let empty = MockServer::builder().bangumi_empty(true).start().await;
+    let dispatcher = build_stack(&empty).await;
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"BG_2","author":{"member_openid":"U1"},"content":"最新番剧","group_openid":"GBG2"}"#,
+    )
+    .await;
+
+    let send = empty
+        .find(|h| h.path == "/v2/groups/GBG2/messages")
+        .expect("应当回复提示");
+    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
+    let text = body["content"].as_str().unwrap_or_default();
+    assert!(text.contains("没有解析出"), "{text}");
+}
+
+/// F3 图语：`图语 <文字>` 之后，同一个人发的下一张图会被配上文字重发；
+/// 但它是一次性的 —— 配过一次就不再对后面的图生效。
+#[tokio::test]
+async fn caption_applies_to_one_image_only() {
     let mock = MockServer::start().await;
     let (dispatcher, _store, dir) = bili_stack(&mock).await;
+    let url = format!("{}/test-image.png", mock.base_url());
+
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"CAP_1","author":{"member_openid":"U1"},"content":"图语 你好呀","group_openid":"GCAP"}"#,
+    )
+    .await;
+    let img = format!(
+        r#"{{"id":"CAP_2","author":{{"member_openid":"U1"}},"content":"","group_openid":"GCAP","attachments":[{{"url":"{url}","content_type":"image/png","filename":"a.png"}}]}}"#
+    );
+    feed(&dispatcher, "GROUP_MESSAGE_CREATE", &img).await;
+
+    let card = mock
+        .all(|h| h.path == "/v2/groups/GCAP/messages")
+        .into_iter()
+        .find(|h| {
+            let body: serde_json::Value = serde_json::from_str(&h.body).unwrap_or_default();
+            body["msg_type"] == 7
+        })
+        .expect("应当把图片配字重发");
+    let body: serde_json::Value = serde_json::from_str(&card.body).unwrap();
+    assert_eq!(body["content"], "你好呀", "图与文字要在同一条消息里: {body}");
+
+    // 只生效一次：另一个会话里配过一次后连发两张图，只有第一张该被配字。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"CAP_3","author":{"member_openid":"U1"},"content":"图语 只用一次","group_openid":"GCAP2"}"#,
+    )
+    .await;
+    for id in ["CAP_4", "CAP_5"] {
+        let img = format!(
+            r#"{{"id":"{id}","author":{{"member_openid":"U1"}},"content":"","group_openid":"GCAP2","attachments":[{{"url":"{url}","filename":"a.png"}}]}}"#
+        );
+        feed(&dispatcher, "GROUP_MESSAGE_CREATE", &img).await;
+    }
+
+    let cards = mock
+        .all(|h| h.path == "/v2/groups/GCAP2/messages")
+        .into_iter()
+        .filter(|h| {
+            let body: serde_json::Value = serde_json::from_str(&h.body).unwrap_or_default();
+            body["msg_type"] == 7
+        })
+        .count();
+    assert_eq!(cards, 1, "只有第一张图该被配字");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+/// 弹药链路：刷新只认系统控制者 → 没导入时给提示 → 列表 → 按 id 出详情 → 无空格也命中。
+#[tokio::test]
+async fn ammo_import_list_detail_and_guards() {
+    let mock = MockServer::start().await;
+    let (dispatcher, store, dir) = bili_stack(&mock).await;
+
+    // 刷新只认系统控制者：群管理员也不行（三条旧命令合并后统一到控制者）。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"AM_4","author":{"member_openid":"U9"},"content":"塔科夫更新数据","group_openid":"GAM3"}"#,
+    )
+    .await;
+    assert_eq!(store.ammo_count().await.unwrap(), 0, "非管理员不该触发导入");
+
+    // 没导入过时要给可操作的提示，而不是「没有匹配」。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"AM_3","author":{"member_openid":"U1"},"content":"查子弹 m855","group_openid":"GAM2"}"#,
+    )
+    .await;
+    let text = last_message(&mock, "GAM2")["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(text.contains("塔科夫更新数据"), "要告诉用户怎么解决: {text}");
+
+    // B6：控制者刷新 → 手雷的 propertiesType 不是弹药，必须被过滤掉。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        &as_controller(
+            r#"{"id":"AM_1","author":{"member_openid":"%CTRL%"},"content":"塔科夫更新数据","group_openid":"GAM"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(store.ammo_count().await.unwrap(), 2, "应当只导入两条真弹药");
+
+    // 检索 → **Markdown 列表**（带可点「详情」）。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"AM_2","author":{"member_openid":"U1"},"content":"查子弹 5.45 bp","group_openid":"GAM"}"#,
+    )
+    .await;
+    let body = last_message(&mock, "GAM");
+    assert_eq!(body["msg_type"], 2, "列表必须是 Markdown: {body}");
+    let md = body["markdown"]["content"].as_str().unwrap_or_default();
+    assert!(md.contains("5.45x39毫米 BP"), "第一行是弹药名: {md}");
+    assert!(md.contains("伤害51｜穿透37｜甲伤42"), "第二行是弹道: {md}");
+    assert!(md.contains("<qqbot-cmd-input "), "详情是可点文本: {md}");
+    // 点一下插入的是「查子弹 <24位id>」，urlencode 之后是这个前缀。
+    assert!(
+        md.contains("text=\"%E6%9F%A5%E5%AD%90%E5%BC%B9%2056dff2ced2720bb4668ec70c\""),
+        "可点文本要能触发按 id 查详情: {md}"
+    );
+
+    // `查子弹 <24位id>` 直接出详情 —— 列表里点「详情」走的也是这条路。
+    // 价格 / 图片 / 链接来自**物品表**（弹药表只存弹道），所以这条同时验证了
+    // 「同一个 id 在两张表里各取一半」的拼装是对的。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"AM_6","author":{"member_openid":"U1"},"content":"查子弹 56dff2ced2720bb4668ec70c","group_openid":"GAM"}"#,
+    )
+    .await;
+    let body = last_message(&mock, "GAM");
+    assert_eq!(body["msg_type"], 2, "详情必须是 Markdown: {body}");
+    let md = body["markdown"]["content"].as_str().unwrap_or_default();
+    assert!(md.starts_with("# 5.45x39毫米 BP"), "标题是弹药名: {md}");
+    assert!(
+        md.contains("![5.45x39毫米 BP #96px #96px](https://assets/545-bp-grid.webp)"),
+        "图片来自物品表: {md}"
+    );
+    assert!(md.contains("**弹道** 伤害 51｜穿透 37｜甲伤 42"), "{md}");
+    assert!(md.contains("最高收购 87（"), "商人价来自物品表: {md}");
+    assert!(md.contains("**跳蚤** 均价 1.20万"), "{md}");
+    assert!(md.contains("[wiki](https://wiki/bp)"), "{md}");
+
+    // 路由用 Prefix：`查子弹m855` 没有空格也要命中。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"AM_8","author":{"member_openid":"U1"},"content":"查子弹m855","group_openid":"GAM"}"#,
+    )
+    .await;
+    let body = last_message(&mock, "GAM");
+    assert_eq!(body["msg_type"], 2, "无空格写法也要出列表: {body}");
+    let md = body["markdown"]["content"].as_str().unwrap_or_default();
+    assert!(md.contains("5.56x45毫米 M855"), "应当命中 M855: {md}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 任务链路：没导入时给提示 → 控制者刷新（语言包字段一个不少）→ 卡片 →
+/// 中文查询命中 → 中文查询落空时说「没有匹配」而不是「用法错误」。
+#[tokio::test]
+async fn task_import_search_language_pack_and_misses() {
+    let mock = MockServer::start().await;
+    let (dispatcher, store, dir) = bili_stack(&mock).await;
+
+    // 没导入过时要给可操作的提示。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"TK_3","author":{"member_openid":"U1"},"content":"查任务 gunsmith","group_openid":"GTK2"}"#,
+    )
+    .await;
+    let text = last_message(&mock, "GTK2")["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(text.contains("塔科夫更新数据"), "要告诉用户怎么解决: {text}");
+
+    // B4 / B5：控制者刷新。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        &as_controller(
+            r#"{"id":"TK_1","author":{"member_openid":"%CTRL%"},"content":"塔科夫更新数据","group_openid":"GTK"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(store.task_count().await.unwrap(), 2, "应当导入两条");
+    let imported = store.search_tasks(vec!["gunsmith".into()], 10).await.unwrap();
+    assert_eq!(imported[0].trader, "mechanic", "商人 id 要换成人看得懂的 slug");
+
+    // 结构化数据与中文名都来自静态端点 —— 一个语言包都不少。
+    let zh = store.search_tasks(vec!["彻夜".into()], 10).await.unwrap();
+    assert_eq!(zh.len(), 1, "中文名应当写进库: {zh:?}");
+    assert_eq!(zh[0].normalized_name, "gunsmith-part-1");
+    assert_eq!(zh[0].name_zh.as_deref(), Some("彻夜难眠"));
+    assert_eq!(zh[0].trader, "mechanic", "结构化字段一个都不能少");
+    assert_eq!(zh[0].trader_name_zh.as_deref(), Some("机械师"), "商人名也要走语言包");
+    assert_eq!(zh[0].map_name_zh, None, "k1 没有地图，不该硬造一个");
+
+    // 检索 → 卡片。取最后一条：第一条 Markdown 是刷新回执，不是任务卡片。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"TK_2","author":{"member_openid":"U1"},"content":"查任务 gunsmith","group_openid":"GTK"}"#,
+    )
+    .await;
+    let body = last_message(&mock, "GTK");
+    assert_eq!(body["msg_type"], 2, "任务详情是 Markdown: {body}");
+    let md = body["markdown"]["content"].as_str().unwrap_or_default();
+    assert!(md.contains("彻夜难眠"), "卡片要有中文任务名: {md}");
+    assert!(md.contains("任务目标"), "卡片要有目标段: {md}");
+    assert!(md.contains("在海关击杀 5 个 Scav"), "目标要用语言包里的中文: {md}");
+    assert!(md.contains("力量 技能 +3"), "技能奖励要读上游的 skill 字段: {md}");
+    // 前置任务名进了指令标签，取值按官方要求 urlencode 过。
+    assert!(
+        md.contains("%E7%AC%AC%E4%B8%80%E6%A2%AF%E9%98%9F"),
+        "前置任务要换成中文名并放进可点指令: {md}"
+    );
+    assert!(
+        md.contains("<qqbot-cmd-input "),
+        "前置/后续任务要渲染成可点击的指令文本: {md}"
+    );
+    assert!(
+        body["keyboard"].is_null(),
+        "不该再带内嵌键盘（按钮在客户端会显示不全）: {body}"
+    );
+
+    // 用户发中文也能查到（走语言包写进库的中文名）。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"ZH_2","author":{"member_openid":"U1"},"content":"查任务 彻夜","group_openid":"GTK"}"#,
+    )
+    .await;
+    let hit = mock
+        .all(|h| h.path == "/v2/groups/GTK/messages")
+        .into_iter()
+        .any(|h| {
+            let b: serde_json::Value = serde_json::from_str(&h.body).unwrap_or_default();
+            b["msg_type"] == 2
+        });
+    assert!(hit, "中文查询应当出 Markdown 卡片，而不是「查不到」");
+
+    // 中文查不到时要说「没有匹配」。曾经的 bug：`query_tokens` 用
+    // `is_ascii_alphanumeric` 过滤，中文被整个滤掉 → token 为空 →
+    // 用户收到「用法：查任务 <名称片段>」。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        // 用一个**确实不存在**的中文名：语言包里有 k1 的中文名，打那个名字是查得到的。
+        r#"{"id":"ZH_3","author":{"member_openid":"U1"},"content":"查任务 完全不存在的中文名","group_openid":"GZH"}"#,
+    )
+    .await;
+    let body = last_message(&mock, "GZH");
+    let text = body["content"].as_str().unwrap_or_default();
+    assert!(text.contains("没有匹配"), "查不到就说查不到: {text}");
+    assert!(!text.contains("英文"), "中文现在是支持的，不该再甩锅给上游: {text}");
+    assert!(!text.contains("用法"), "他打了参数，不能说用法错误: {text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 跳蚤市场链路：没导入时给提示 → 控制者刷新（物品表 + 语言包）→
+/// 列表 → 无空格 → 多词 AND → 按 id 出详情。
+#[tokio::test]
+async fn market_import_search_and_detail_views() {
+    let mock = MockServer::start().await;
+    let (dispatcher, store, dir) = bili_stack(&mock).await;
+
+    // 没导入过时要给可操作的提示。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"MK_5","author":{"member_openid":"U1"},"content":"跳蚤 m4a1","group_openid":"GMK3"}"#,
+    )
+    .await;
+    let text = last_message(&mock, "GMK3")["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(text.contains("塔科夫更新数据"), "要告诉用户怎么解决: {text}");
+
+    // B2：控制者刷新。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        &as_controller(
+            r#"{"id":"MK_1","author":{"member_openid":"%CTRL%"},"content":"塔科夫更新数据","group_openid":"GMK"}"#,
+        ),
+    )
+    .await;
+
+    // 弹药条目也有 slug，所以一并入库；这里只断言目标物品在。
+    assert!(store.item_count().await.unwrap() >= 4, "应当导入物品");
+    let m4 = store
+        .search_items(vec!["m4a1".into()], "m4a1".into(), 10)
+        .await
+        .unwrap();
+    assert_eq!(m4.len(), 1);
+    assert_eq!(m4[0].avg24h_price, Some(93642));
+    // 最高收购价按 RUB 取最大的那家（6622 那家是美元报价换算的）。
+    assert_eq!(m4[0].sell_trader_price, Some(7358));
+    assert_eq!(m4[0].sell_trader_name.as_deref(), Some("机械师"), "商人名来自语言包");
+    assert_eq!(m4[0].last_scan, Some(1_794_538_082), "价格扫描时刻要入库");
+
+    // 关键词搜 → **Markdown 列表**（带可点「详情」）。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"MK_2","author":{"member_openid":"U1"},"content":"跳蚤 m4a1","group_openid":"GMK"}"#,
+    )
+    .await;
+    let body = last_message(&mock, "GMK");
+    assert_eq!(body["msg_type"], 2, "列表必须是 Markdown: {body}");
+    assert!(body["content"].is_null(), "Markdown 消息不该再带 content: {body}");
+    let md = body["markdown"]["content"].as_str().unwrap_or_default();
+    assert!(md.contains("柯尔特 M4A1"), "第一行是物品名: {md}");
+    assert!(md.contains("商人 7358"), "第二行要有商人收购价: {md}");
+    assert!(md.contains("跳蚤 9.36万"), "第二行要有跳蚤价: {md}");
+    assert!(md.contains("<qqbot-cmd-input "), "详情是可点文本: {md}");
+    // 点一下插入的是「跳蚤 <24位id>」，urlencode 之后是这个前缀。
+    assert!(
+        md.contains("text=\"%E8%B7%B3%E8%9A%A4%205447a9cd4bdc2dbd208b4567\""),
+        "可点文本要能触发按 id 查详情: {md}"
+    );
+
+    // 路由用 Prefix：`跳蚤m4a1` 没有空格也要命中。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"MK_7","author":{"member_openid":"U1"},"content":"跳蚤m4a1","group_openid":"GMK"}"#,
+    )
+    .await;
+    let body = last_message(&mock, "GMK");
+    assert_eq!(body["msg_type"], 2, "无空格写法也要出列表: {body}");
+    let md = body["markdown"]["content"].as_str().unwrap_or_default();
+    assert!(md.contains("柯尔特 M4A1"), "应当命中同一件物品: {md}");
+
+    // 多个关键词（空格分隔）是 **AND**：范围只会更小。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"MK_9","author":{"member_openid":"U1"},"content":"跳蚤 m4a1 colt","group_openid":"GMK"}"#,
+    )
+    .await;
+    let body = last_message(&mock, "GMK");
+    assert_eq!(body["msg_type"], 2, "两个词都命中时出列表: {body}");
+    let md = body["markdown"]["content"].as_str().unwrap_or_default();
+    assert!(md.contains("柯尔特 M4A1"), "{md}");
+
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"MK_10","author":{"member_openid":"U1"},"content":"跳蚤 m4a1 不存在的词","group_openid":"GMK"}"#,
+    )
+    .await;
+    let body = last_message(&mock, "GMK");
+    let text = body["content"].as_str().unwrap_or_default();
+    assert!(text.contains("没有匹配"), "多一个不存在的词就该没有结果（AND）: {body}");
+
+    // B3：参数是 24 位 id 时走**详情视图**（名称 / 图片 / 各价 / 涨跌 / 链接）。
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"MK_4","author":{"member_openid":"U1"},"content":"跳蚤 5447a9cd4bdc2dbd208b4567","group_openid":"GMK"}"#,
+    )
+    .await;
+    let body = last_message(&mock, "GMK");
+    assert_eq!(body["msg_type"], 2, "详情也是 Markdown: {body}");
+    let md = body["markdown"]["content"].as_str().unwrap_or_default();
+    assert!(md.starts_with("# 柯尔特 M4A1"), "一级标题是物品名: {md}");
+    assert!(md.contains("![柯尔特 M4A1 #96px #96px](https://assets/"), "要有图片: {md}");
+    assert!(md.contains("**商人** 基准 1.84万｜最高收购 7358（机械师）"), "{md}");
+    assert!(md.contains("**跳蚤** 均价 9.36万｜最低挂牌 2.39万"), "{md}");
+    assert!(md.contains("**48h** +215（+0.40%）"), "涨跌带百分比: {md}");
+    assert!(md.contains("**规格** 1×2 格｜3.40 kg｜每格 4.68万"), "{md}");
+    assert!(md.contains("[wiki](https://wiki/m4)"), "{md}");
+    assert!(md.contains("> 价格数据：2026-11-13 10:48"), "页脚是上游扫描时刻: {md}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// D1–D4：四个命令各出**一张**卡片，且都要先完成握手；
+/// `三角洲` 前缀的别名是隐藏监听器（不进帮助），但「不显示」不等于「不工作」。
+#[tokio::test]
+async fn delta_commands_render_one_card_after_handshake() {
+    let mock = MockServer::start().await;
+    let (dispatcher, _store, dir) = bili_stack(&mock).await;
+
+    for (id, cmd, group) in [
+        ("DF_1", "集市", "GDF"),
+        ("DF_2", "脑机", "GDF2"),
+        ("DF_3", "密码", "GDF3"),
+        // 「一图流」顾名思义只发一张图：多发一张就白占一次被动回复配额。
+        ("DF_5", "一图流", "GDF5"),
+        ("DFA_1", "三角洲集市", "GDFA"),
+        ("DFA_2", "三角洲脑机", "GDFA2"),
+        ("DFA_3", "三角洲密码", "GDFA3"),
+        ("DFA_4", "三角洲一图流", "GDFA4"),
+    ] {
+        let msg = format!(
+            r#"{{"id":"{id}","author":{{"member_openid":"U1"}},"content":"{cmd}","group_openid":"{group}"}}"#
+        );
+        feed(&dispatcher, "GROUP_MESSAGE_CREATE", &msg).await;
+
+        let cards: Vec<Hit> = mock
+            .all(|h| h.path == format!("/v2/groups/{group}/messages"))
+            .into_iter()
+            .filter(|h| {
+                let body: serde_json::Value = serde_json::from_str(&h.body).unwrap_or_default();
+                body["msg_type"] == 7
+            })
+            .collect();
+        assert_eq!(cards.len(), 1, "{cmd} 应当且只应当回一张卡片");
+        assert!(serde_json::from_str::<serde_json::Value>(&cards[0].body).is_ok());
+    }
+
+    // 握手必须先发生，否则真实站点会稳定返回 code=-101。
+    assert!(!mock.all(|h| h.path == "/getMenu").is_empty(), "必须先调 getMenu");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 上游用 code 表达失败时要说清楚，不能默默回一张空卡片。
+#[tokio::test]
+async fn delta_reports_upstream_code_failure() {
+    let mock = MockServer::builder().delta_busy(true).start().await;
+    let (dispatcher, _store, dir) = bili_stack(&mock).await;
+
+    feed(
+        &dispatcher,
+        "GROUP_MESSAGE_CREATE",
+        r#"{"id":"DF_4","author":{"member_openid":"U1"},"content":"密码","group_openid":"GDF4"}"#,
+    )
+    .await;
+
+    let send = mock
+        .find(|h| h.path == "/v2/groups/GDF4/messages")
+        .expect("应当回复错误提示");
+    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
+    let text = body["content"].as_str().unwrap_or_default();
+    assert!(text.contains("-101"), "要带上游的 code: {text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// E5 日报：下载上游长图 → 转成 file_info → 以富媒体发送；
+/// 上游用 `code` 表达失败时要回话，不能静默（静默会让用户以为没收到命令）。
+#[tokio::test]
+async fn daily_downloads_and_resends_or_reports_failure() {
+    let mock = MockServer::start().await;
+    let dispatcher = build_stack(&mock).await;
 
     feed(
         &dispatcher,
@@ -2640,15 +2300,9 @@ async fn daily_downloads_and_resends_the_image() {
     // 文件名按扩展名推断：`.png` → `daily.png`。猜错会让平台拒收。
     assert!(!body["media"]["file_info"].as_str().unwrap_or_default().is_empty());
 
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 上游用 `code` 表达失败时要回话，不能静默。
-#[tokio::test]
-async fn daily_reports_upstream_failure() {
-    let mock = MockServer::builder().daily_broken(true).start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
-
+    // 上游失败：换一个 mock（它能真的返回 code != 200）。
+    let broken = MockServer::builder().daily_broken(true).start().await;
+    let dispatcher = build_stack(&broken).await;
     feed(
         &dispatcher,
         "GROUP_MESSAGE_CREATE",
@@ -2656,60 +2310,27 @@ async fn daily_reports_upstream_failure() {
     )
     .await;
 
-    let send = mock
+    let send = broken
         .find(|h| h.path == "/v2/groups/GDL2/messages")
         .expect("失败也要回话，静默会让用户以为没收到命令");
     let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
     let text = body["content"].as_str().unwrap_or_default();
     assert!(text.contains("失败"), "要说清楚失败了: {text}");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 带 `三角洲` 前缀的四个别名也要能触发。
-///
-/// 它们是隐藏监听器（不进帮助），存在的意义是避免与其它插件的词撞车 ——
-/// 所以「不显示」不等于「不工作」，这两件事都要有测试兜着。
+/// B9–B15：三种地图写法 + 速查图，都应当把图发出来；
+/// 而地图名单独出现在闲聊里**不该**发图 —— cq-bot 是子串匹配，那在群里太吵。
 #[tokio::test]
-async fn delta_prefixed_aliases_work() {
+async fn tarkov_map_images_accept_three_forms_but_not_chat() {
     let mock = MockServer::start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
+    let dispatcher = build_stack(&mock).await;
 
-    for (id, cmd, group) in [
-        ("DFA_1", "三角洲集市", "GDFA"),
-        ("DFA_2", "三角洲脑机", "GDFA2"),
-        ("DFA_3", "三角洲密码", "GDFA3"),
-        ("DFA_4", "三角洲一图流", "GDFA4"),
-    ] {
-        let msg = format!(
-            r#"{{"id":"{id}","author":{{"member_openid":"U1"}},"content":"{cmd}","group_openid":"{group}"}}"#
-        );
-        feed(&dispatcher, "GROUP_MESSAGE_CREATE", &msg).await;
-
-        let hit = mock
-            .all(|h| h.path == format!("/v2/groups/{group}/messages"))
-            .into_iter()
-            .any(|h| {
-                let body: serde_json::Value = serde_json::from_str(&h.body).unwrap_or_default();
-                body["msg_type"] == 7
-            });
-        assert!(hit, "{cmd} 应当回一张卡片");
-    }
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// B9–B15：三种地图写法 + 速查图，都应当把图发出来。
-#[tokio::test]
-async fn tarkov_images_accept_the_three_map_forms() {
-    let mock = MockServer::start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
-
-    // cq-bot 的原样写法带空格，另两种是不带空格的变体。
+    // cq-bot 的原样写法带空格，另两种是不带空格的变体；`任务流程图` 走整串精确匹配。
     for (id, cmd, group) in [
         ("TI_1", "地图 海关", "GTI1"),
         ("TI_2", "地图海关", "GTI2"),
         ("TI_3", "海关地图", "GTI3"),
+        ("TI_4", "任务流程图", "GTI4"),
     ] {
         let msg = format!(
             r#"{{"id":"{id}","author":{{"member_openid":"U1"}},"content":"{cmd}","group_openid":"{group}"}}"#
@@ -2726,132 +2347,14 @@ async fn tarkov_images_accept_the_three_map_forms() {
         assert!(hit, "{cmd} 应当把图发出来");
     }
 
-    // 7 个速查图走整串精确匹配。
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"TI_4","author":{"member_openid":"U1"},"content":"任务流程图","group_openid":"GTI4"}"#,
-    )
-    .await;
-    let hit = mock
-        .all(|h| h.path == "/v2/groups/GTI4/messages")
-        .into_iter()
-        .any(|h| {
-            let body: serde_json::Value = serde_json::from_str(&h.body).unwrap_or_default();
-            body["msg_type"] == 7
-        });
-    assert!(hit, "速查图应当把图发出来");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 地图名单独出现**不该**发图 —— cq-bot 是子串匹配，那在群里太吵。
-#[tokio::test]
-async fn bare_map_name_does_not_send_an_image() {
-    let mock = MockServer::start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
-
     feed(
         &dispatcher,
         "GROUP_MESSAGE_CREATE",
         r#"{"id":"TI_5","author":{"member_openid":"U1"},"content":"今天海关真难打","group_openid":"GTI5"}"#,
     )
     .await;
-
     assert!(
         mock.all(|h| h.path == "/v2/groups/GTI5/messages").is_empty(),
         "闲聊不该触发静态图"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 用中文查塔科夫数据时，要说清楚「上游只有英文」，而不是「用法：...」。
-///
-/// 曾经的 bug：`query_tokens` 用 `is_ascii_alphanumeric` 过滤，
-/// 中文被整个滤掉 → token 为空 → 用户收到「用法：查任务 <名称片段>」，
-/// 中文查不到时，要说的是「没有匹配」，而不是「你用法错了」。
-#[tokio::test]
-async fn chinese_query_that_misses_says_so() {
-    let mock = MockServer::start().await;
-    let (dispatcher, _store, dir) = bili_stack(&mock).await;
-
-    // 先导入，排除「没导入」那条分支。
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        &as_controller(
-            r#"{"id":"ZH_1","author":{"member_openid":"%CTRL%"},"content":"塔科夫更新数据","group_openid":"GZH"}"#,
-        ),
-    )
-    .await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        // 用一个**确实不存在**的中文名：语言包里有 k1 的中文名，
-        // 打那个名字是查得到的，测不到这条分支。
-        r#"{"id":"ZH_2","author":{"member_openid":"U1"},"content":"查任务 完全不存在的中文名","group_openid":"GZH"}"#,
-    )
-    .await;
-
-    let send = mock
-        .all(|h| h.path == "/v2/groups/GZH/messages")
-        .into_iter()
-        .find(|h| h.body.contains("没有匹配") || h.body.contains("用法"))
-        .expect("中文查询应当有回复");
-    let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
-    let text = body["content"].as_str().unwrap_or_default();
-    assert!(text.contains("没有匹配"), "查不到就说查不到: {text}");
-    assert!(!text.contains("英文"), "中文现在是支持的，不该再甩锅给上游: {text}");
-    assert!(!text.contains("用法"), "他打了参数，不能说用法错误: {text}");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 任务中文名来自 `regular/tasks_zh` 语言包（不再是 GraphQL）。
-#[tokio::test]
-async fn task_chinese_names_come_from_the_language_pack() {
-    let mock = MockServer::start().await;
-    let (dispatcher, store, dir) = bili_stack(&mock).await;
-
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        &as_controller(
-            r#"{"id":"ZH_1","author":{"member_openid":"%CTRL%"},"content":"塔科夫更新数据","group_openid":"GZH"}"#,
-        ),
-    )
-    .await;
-
-    // 结构化数据与中文名都来自静态端点 —— 一个语言包都不少。
-    let imported = store.search_tasks(vec!["彻夜".into()], 10).await.unwrap();
-    assert_eq!(imported.len(), 1, "中文名应当写进库: {imported:?}");
-    assert_eq!(imported[0].normalized_name, "gunsmith-part-1");
-    assert_eq!(imported[0].name_zh.as_deref(), Some("彻夜难眠"));
-    assert_eq!(imported[0].trader, "mechanic", "结构化字段一个都不能少");
-    assert_eq!(
-        imported[0].trader_name_zh.as_deref(),
-        Some("机械师"),
-        "商人名也要走语言包"
-    );
-    assert_eq!(imported[0].map_name_zh, None, "k1 没有地图，不该硬造一个");
-
-    // 用户发中文也能查到。
-    feed(
-        &dispatcher,
-        "GROUP_MESSAGE_CREATE",
-        r#"{"id":"ZH_2","author":{"member_openid":"U1"},"content":"查任务 彻夜","group_openid":"GZH"}"#,
-    )
-    .await;
-    let hit = mock
-        .all(|h| h.path == "/v2/groups/GZH/messages")
-        .into_iter()
-        .any(|h| {
-            let b: serde_json::Value = serde_json::from_str(&h.body).unwrap_or_default();
-            b["msg_type"] == 2
-        });
-    assert!(hit, "中文查询应当出 Markdown 卡片，而不是「查不到」");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

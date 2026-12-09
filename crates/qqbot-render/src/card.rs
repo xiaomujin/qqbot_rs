@@ -572,32 +572,33 @@ mod tests {
         assert_eq!(Card::new("t").row("甲", "1").height(), 156 + 48 + 40);
         assert_eq!(Card::new("t").row("甲", "1").height(), 244);
 
-        assert_eq!(
-            Card::new("t").row("甲", "1").section("段").row("乙", "2").height(),
-            156 + 3 * 48 + 40
-        );
-        assert_eq!(
-            Card::new("t").row("甲", "1").section("段").row("乙", "2").height(),
-            340
-        );
+        let three_rows = Card::new("t").row("甲", "1").section("段").row("乙", "2");
+        assert_eq!(three_rows.height(), 156 + 3 * 48 + 40);
+        assert_eq!(three_rows.height(), 340);
+
+        // 宽度只进 `to_data`，不影响高度（表格卡不折行，行数是数出来的）。
+        let wide = three_rows.clone().width(720);
+        assert_eq!(wide.width, 720);
+        assert_eq!(wide.to_data()["width"], 720);
+        assert_eq!(wide.height(), three_rows.height(), "宽度不影响高度");
     }
 
-    /// 分段行决定模板：有 Section 就必须走 sections.svg，
-    /// 否则小标题会被当成「左标签 + 右值」画出来。
+    /// 模板由行类型决定：段落 / 注释切成长文卡（优先），有分段就走 sections.svg，
+    /// 否则 card.svg。分段行若落到 card.svg 会被当成「左标签 + 右值」画出来。
     #[test]
-    fn template_follows_the_presence_of_a_section() {
-        assert_eq!(Card::new("t").template(), "card.svg");
-        assert_eq!(Card::new("t").row("甲", "1").template(), "card.svg");
-        assert_eq!(Card::new("t").section("段").template(), "sections.svg");
-        assert_eq!(Card::new("t").row("甲", "1").section("段").template(), "sections.svg");
-    }
-
-    /// 段落 / 注释行把卡片切成长文模板；长文判定优先于分段。
-    #[test]
-    fn template_follows_paragraphs_and_notes() {
-        assert_eq!(Card::new("t").paragraph("正文").template(), "lines.svg");
-        assert_eq!(Card::new("t").note("微语").template(), "lines.svg");
-        assert_eq!(Card::new("t").section("段").paragraph("正文").template(), "lines.svg");
+    fn template_follows_the_rows() {
+        for (card, expected) in [
+            (Card::new("t"), "card.svg"),
+            (Card::new("t").row("甲", "1"), "card.svg"),
+            (Card::new("t").section("段"), "sections.svg"),
+            (Card::new("t").row("甲", "1").section("段"), "sections.svg"),
+            // 长文判定优先于分段：长文卡里可以夹小标题。
+            (Card::new("t").paragraph("正文"), "lines.svg"),
+            (Card::new("t").note("微语"), "lines.svg"),
+            (Card::new("t").section("段").paragraph("正文"), "lines.svg"),
+        ] {
+            assert_eq!(card.template(), expected, "{:?} 选错了模板", card.rows);
+        }
     }
 
     #[test]
@@ -609,13 +610,15 @@ mod tests {
         assert!(!Card::new("t").paragraph("正文").is_empty());
     }
 
-    /// 字段形状：模板靠这些键取值。
+    /// 字段形状：模板靠这些键取值。高度公式本身由上面那条测试负责，
+    /// 这里只钉「数据里带的是 `Card::height()` 算出来的那个值」。
     #[test]
     fn to_data_carries_title_rows_and_geometry() {
-        let data = Card::new("标题").row("甲", "1").section("段").to_data();
+        let card = Card::new("标题").row("甲", "1").section("段");
+        let data = card.to_data();
         assert_eq!(data["title"], "标题");
         assert_eq!(data["width"], CARD_DEFAULT_WIDTH);
-        assert_eq!(data["height"], 156 + 2 * 48 + 40);
+        assert_eq!(data["height"].as_u64(), Some(card.height() as u64));
 
         let rows = data["rows"].as_array().expect("rows 必须是数组");
         assert_eq!(rows.len(), 2);
@@ -643,15 +646,6 @@ mod tests {
         assert_eq!(data["footer"], "共 3 条");
         assert_eq!(data["subtitle"], "星期二");
         assert_eq!(data["stamp"], "2026-11-17");
-    }
-
-    #[test]
-    fn width_overrides_the_default() {
-        assert_eq!(Card::new("t").width, CARD_DEFAULT_WIDTH);
-        let card = Card::new("t").width(720);
-        assert_eq!(card.width, 720);
-        assert_eq!(card.to_data()["width"], 720);
-        assert_eq!(card.height(), Card::new("t").height(), "宽度不影响高度");
     }
 
     #[test]
@@ -684,16 +678,16 @@ mod tests {
         assert_eq!(lines.len(), 2, "40 字在 33 字一行下应当折成 2 行：{lines:?}");
         assert_eq!(lines[0].chars().count(), 33);
         assert_eq!(lines[1].chars().count(), 7);
-    }
 
-    /// 半角字符算半个字宽：同一行能塞更多。
-    #[test]
-    fn ascii_counts_as_half_width() {
+        // 半角字符算半个字宽：同一行能塞更多。
         // 33.8 个字号单位 ≈ 61 个 ASCII 字母（0.55 每个）—— 取 40 个稳妥
         let lines = wrap_text(&"a".repeat(40), 33.8);
         assert_eq!(lines.len(), 1, "40 个半角字母不该折行：{lines:?}");
         let lines = wrap_text(&"a".repeat(70), 33.8);
         assert_eq!(lines.len(), 2, "70 个半角字母应当折行：{lines:?}");
+
+        // 换行符是硬换行：段落里的 `\n` 各自成行，不被合并。
+        assert_eq!(wrap_text("甲\n乙", 33.8), vec!["甲".to_string(), "乙".to_string()]);
     }
 
     /// 英数串按词断行：`DeepSeek` 不能被切成 `Deep` / `Seek`。
@@ -724,16 +718,11 @@ mod tests {
         }
     }
 
-    /// 换行符是硬换行：段落里的 `\n` 各自成行，不被合并。
-    #[test]
-    fn explicit_newlines_survive() {
-        assert_eq!(wrap_text("甲\n乙", 33.8), vec!["甲".to_string(), "乙".to_string()]);
-    }
-
     /// 行首禁则：续行不能以「，。」这类标点起头。
     ///
     /// 这道题是渲染出来才发现的（早报第 10~15 条续行以逗号开头），
     /// 做法是把上一行最后一个字带下来 —— 所以断点会比"塞满"早一个字。
+    /// 但那一行只有一个字时不能再往外带，否则会把上一行清空。
     #[test]
     fn closing_punctuation_never_starts_a_line() {
         // 6 个字宽：前 6 字占满，第 7 个字符是「，」
@@ -751,18 +740,16 @@ mod tests {
         // 半角标点同样处理。
         let ascii = wrap_text("abcdefg, hij", 4.0);
         assert!(ascii.iter().all(|line| !line.starts_with(',')), "{ascii:?}");
-    }
 
-    /// 一整行只有一个字时不能再往外带：「带下来」会把上一行清空。
-    #[test]
-    fn the_carry_never_empties_the_previous_line() {
-        let lines = wrap_text("甲，乙", 1.0);
-        assert!(lines.iter().all(|line| !line.is_empty()), "{lines:?}");
+        // 一整行只有一个字时不能再往外带：「带下来」会把上一行清空。
+        let narrow = wrap_text("甲，乙", 1.0);
+        assert!(narrow.iter().all(|line| !line.is_empty()), "{narrow:?}");
     }
 
     // ---- 长文卡的几何 ----
 
     /// 长文卡高度 = 首行 470 + 折行数 × 48 + 注释框（含空隙）+ 页脚余量 40。
+    /// 注释框自己也会随折行变高，否则长微语会溢出灰底框。
     #[test]
     fn longform_height_counts_wrapped_lines_and_the_note() {
         let card = Card::new("早报").paragraph("字".repeat(33));
@@ -776,11 +763,7 @@ mod tests {
             with_note.height(),
             LINES_FIRST_ROW_Y + 2 * LINES_ROW_HEIGHT + LINES_NOTE_GAP + note_height + 40
         );
-    }
 
-    /// 注释框里的行同样折行，框高跟着长 —— 否则长微语会溢出灰底框。
-    #[test]
-    fn the_note_box_grows_with_its_wrapped_lines() {
         let short = Card::new("早报").note("微语");
         let long = Card::new("早报").note("微".repeat(120));
         assert_eq!(short.note_block().unwrap().lines.len(), 1);
@@ -822,7 +805,7 @@ mod tests {
 
         let note = &data["note"];
         assert_eq!(note["top"], LINES_FIRST_ROW_Y + 2 * LINES_ROW_HEIGHT + LINES_NOTE_GAP);
-        assert_eq!(note["height"], LINES_NOTE_PAD_Y * 2 + LINES_NOTE_ROW_HEIGHT);
+        assert_eq!(note["height"].as_u64(), Some(card.note_block().unwrap().height as u64));
         let note_lines = note["lines"].as_array().expect("note.lines 必须是数组");
         assert_eq!(note_lines[0]["text"], "微语");
         // 基线在框内：比框顶高，比框底低。
@@ -837,12 +820,16 @@ mod tests {
 
     // ---- 输出倍率 ----
 
-    /// 三档量化：放得下就用高档，放不下就降档。
+    /// 三档量化 + 越界防护：放得下就用高档，放不下就降档；连 1.0 都放不下时
+    /// 只缩倍率、绝不丢内容（字小一点还能读，少几条新闻就是错的）。
     ///
     /// 高度 = 470 + 行数 × 48 + 40，所以档位分界是
     /// `48n ≤ 2048`（2.0）与 `48n ≤ 2730`（1.5）。
+    ///
+    /// `MAX_DIMENSION` 限的是**输出像素**：2.0 放不下的长文卡会直接 `BadSize`，
+    /// 整张卡片发不出去（线上表现为「日报发不出来」），所以这道闸必须钉住。
     #[test]
-    fn fit_scale_picks_the_highest_tier_that_fits() {
+    fn fit_scale_picks_the_highest_tier_that_fits_and_stays_within_max_dimension() {
         // 表格卡很矮：2.0 放得下。
         assert_eq!(Card::new("t").row("甲", "1").fit_scale(2.0), 2.0);
 
@@ -855,11 +842,16 @@ mod tests {
         let longer = Card::new("早报").paragraph("字".repeat(33 * 48));
         assert_eq!(longer.height(), 2814, "构造的卡片行数不对");
         assert_eq!(longer.fit_scale(2.0), 1.0);
-    }
 
-    /// 连 1.0 都放不下：缩倍率、不丢内容（也不许算出 0 或负数）。
-    #[test]
-    fn fit_scale_shrinks_below_one_instead_of_dropping_content() {
+        // 调用方要更低的倍率时不被抬高；非法值退回 1.0。
+        assert_eq!(Card::new("t").row("甲", "1").fit_scale(1.0), 1.0);
+        assert_eq!(Card::new("t").row("甲", "1").fit_scale(0.0), 1.0, "非法值退回 1.0");
+
+        // 宽度也受 4096 约束：宽到离谱的卡片同样得降倍率。
+        let wide = Card::new("t").row("甲", "1").width(3000);
+        assert_eq!(wide.fit_scale(2.0), 1.0, "3000 宽 ×2 会超上限");
+
+        // 连 1.0 都放不下：缩倍率、不丢内容（也不许算出 0 或负数）。
         let huge = Card::new("早报").paragraph("字".repeat(33 * 120));
         assert!(huge.height() > MAX_DIMENSION, "构造的卡片不够高：{}", huge.height());
         let scale = huge.fit_scale(2.0);
@@ -870,19 +862,5 @@ mod tests {
             "缩完仍然放不下：{} × {scale}",
             huge.height()
         );
-    }
-
-    /// 调用方要更低的倍率时不被抬高。
-    #[test]
-    fn fit_scale_never_exceeds_the_preferred_value() {
-        assert_eq!(Card::new("t").row("甲", "1").fit_scale(1.0), 1.0);
-        assert_eq!(Card::new("t").row("甲", "1").fit_scale(0.0), 1.0, "非法值退回 1.0");
-    }
-
-    /// 宽度也受 4096 约束：宽到离谱的卡片同样得降倍率。
-    #[test]
-    fn fit_scale_respects_the_width_limit_too() {
-        let wide = Card::new("t").row("甲", "1").width(3000);
-        assert_eq!(wide.fit_scale(2.0), 1.0, "3000 宽 ×2 会超上限");
     }
 }

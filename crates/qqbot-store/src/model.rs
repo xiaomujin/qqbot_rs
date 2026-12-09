@@ -91,13 +91,11 @@ mod tests {
         }
     }
 
+    /// 短正文原样保留；超长正文按**字符**（不是字节）截断，恰好留一个省略号。
     #[test]
-    fn short_content_is_untouched() {
+    fn content_is_truncated_by_chars_not_bytes() {
         assert_eq!(msg("你好").truncated_content(), "你好");
-    }
 
-    #[test]
-    fn long_content_is_truncated_by_chars_not_bytes() {
         let long = "中".repeat(MAX_CONTENT_CHARS + 500);
         let owned = msg(&long);
         let cut = owned.truncated_content();

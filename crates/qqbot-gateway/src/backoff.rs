@@ -55,8 +55,9 @@ fn jitter(d: Duration) -> Duration {
 mod tests {
     use super::*;
 
+    /// 退避按倍数增长但不超过上限（抖动下限也要保住），`reset()` 把计数清零。
     #[test]
-    fn grows_then_caps() {
+    fn grows_then_caps_and_resets() {
         let mut b = Backoff::new(Duration::from_secs(1), Duration::from_secs(8));
         for _ in 0..12 {
             let d = b.next_delay();
@@ -64,14 +65,12 @@ mod tests {
             assert!(d >= Duration::from_millis(400), "抖动下限异常: {d:?}");
         }
         assert!(b.attempt() == 12);
-    }
 
-    #[test]
-    fn reset_clears_state() {
-        let mut b = Backoff::default();
-        b.next_delay();
-        b.next_delay();
+        // 连接成功后重置，下一次重连从 base 重新开始。
         b.reset();
         assert_eq!(b.attempt(), 0);
+        let after = b.next_delay();
+        assert_eq!(b.attempt(), 1);
+        assert!(after <= Duration::from_secs(2), "重置后应从 base 重新增长: {after:?}");
     }
 }

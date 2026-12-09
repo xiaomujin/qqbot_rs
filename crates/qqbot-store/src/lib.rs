@@ -260,18 +260,15 @@ impl MessageStore {
 mod tests {
     use super::*;
 
-    #[test]
-    fn default_retention_is_one_year() {
-        let cfg = StoreConfig::default();
-        assert_eq!(cfg.retention_days(), 365);
-    }
-
+    /// 保留期默认一年；不足一天的部分按整天向下取整。
     #[test]
     fn retention_days_truncates_partial_days() {
+        assert_eq!(StoreConfig::default().retention_days(), 365, "默认保留一年");
+
         let cfg = StoreConfig {
             retention: Duration::from_secs(365 * DAY_SECS + 3600),
             ..StoreConfig::default()
         };
-        assert_eq!(cfg.retention_days(), 365);
+        assert_eq!(cfg.retention_days(), 365, "多出来的 1 小时不算一天");
     }
 }

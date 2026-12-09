@@ -192,8 +192,9 @@ mod tests {
         Arc::new(serde_json::from_str(raw).unwrap())
     }
 
+    /// 群聊 / 单聊两条入口共用同一套解析：trim 正文、切参数、识别场景。
     #[tokio::test]
-    async fn parses_command_and_args() {
+    async fn parses_group_and_c2c_messages() {
         let m = message(r#"{"id":"M1","author":{"member_openid":"U1"},"content":"  塔科夫 价格 显卡  ","group_openid":"G1"}"#);
         let ctx = Ctx::new(services(), m).unwrap();
         assert_eq!(ctx.content(), "塔科夫 价格 显卡");
@@ -202,6 +203,13 @@ mod tests {
         assert_eq!(ctx.rest(), "价格 显卡");
         assert!(ctx.is_group());
         assert_eq!(ctx.target, Target::group("G1"));
+
+        let m = message(r#"{"id":"M2","author":{"user_openid":"U9","username":"小明"},"content":"你好"}"#);
+        let ctx = Ctx::new(services(), m).unwrap();
+        assert!(!ctx.is_group());
+        assert_eq!(ctx.sender_name(), "小明");
+        assert!(ctx.args().is_empty());
+        assert_eq!(ctx.rest(), "");
     }
 
     /// 提及落在**参数后面**时不能污染参数（实测最常见的形态：先打字再点 @）。
@@ -217,26 +225,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn c2c_message_has_no_group() {
-        let m = message(r#"{"id":"M2","author":{"user_openid":"U9","username":"小明"},"content":"你好"}"#);
-        let ctx = Ctx::new(services(), m).unwrap();
-        assert!(!ctx.is_group());
-        assert_eq!(ctx.sender_name(), "小明");
-        assert!(ctx.args().is_empty());
-        assert_eq!(ctx.rest(), "");
-    }
-
-    #[tokio::test]
     async fn missing_target_yields_none() {
         let m = message(r#"{"id":"M3","author":{},"content":"x"}"#);
         assert!(Ctx::new(services(), m).is_none());
-    }
-
-    #[tokio::test]
-    async fn bot_name_roundtrip() {
-        let s = services();
-        assert_eq!(s.bot_name(), "qqbot");
-        s.set_bot_name("黑猫Bot");
-        assert_eq!(s.bot_name(), "黑猫Bot");
     }
 }

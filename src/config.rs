@@ -697,11 +697,14 @@ mod tests {
         assert_eq!(parsed.tarkov.images_dir.as_deref(), Some("D:/img/tarkov_map"));
     }
 
-    /// 塔科夫静态图目录：默认不注册，环境变量优先于文件。
+    /// 两个「可选路径」键：塔科夫静态图目录（默认不注册，没配就不注册那个插件）
+    /// 与资源落盘根目录。空串一律与「未设置」同义。
     #[test]
-    fn tarkov_images_dir_defaults_to_none_and_env_wins() {
+    fn optional_paths_default_and_env_wins() {
         let cfg = resolve(&creds(&[]), None).unwrap();
         assert!(cfg.tarkov_images_dir.is_none(), "没配就不该注册那个插件");
+        assert_eq!(cfg.resources_basepath, PathBuf::from(DEFAULT_RESOURCES_BASEPATH));
+        assert!(cfg.system_controllers.is_none(), "未显式配置时应沿用数据库");
 
         let cfg = resolve(&creds(&[("QQBOT_TARKOV_IMAGES_DIR", "D:/maps")]), None).unwrap();
         assert_eq!(cfg.tarkov_images_dir, Some(PathBuf::from("D:/maps")));
@@ -709,20 +712,15 @@ mod tests {
         // 显式空串与未设置同义 —— 否则用户没法用环境变量关掉文件里的配置。
         let cfg = resolve(&creds(&[("QQBOT_TARKOV_IMAGES_DIR", "  ")]), None).unwrap();
         assert!(cfg.tarkov_images_dir.is_none());
-    }
-
-    #[test]
-    fn resources_basepath_defaults_and_env_wins() {
-        let cfg = resolve(&creds(&[]), None).unwrap();
-        assert_eq!(cfg.resources_basepath, PathBuf::from(DEFAULT_RESOURCES_BASEPATH));
-        assert!(cfg.system_controllers.is_none(), "未显式配置时应沿用数据库");
 
         let cfg = resolve(&creds(&[("QQBOT_RESOURCES_BASEPATH", "D:/img")]), None).unwrap();
         assert_eq!(cfg.resources_basepath, PathBuf::from("D:/img"));
     }
 
+    /// 控制者列表：逗号与空白都算分隔符（多打一个空格不该变成「多了一个空控制者」），
+    /// 并且环境变量优先于文件。
     #[test]
-    fn system_controllers_accept_comma_or_space() {
+    fn system_controllers_parsing_and_precedence() {
         let cfg = resolve(&creds(&[("QQBOT_SYSTEM_CONTROLLERS", "a,b")]), None).unwrap();
         assert_eq!(cfg.system_controllers, Some(vec!["a".into(), "b".into()]));
 
@@ -732,24 +730,20 @@ mod tests {
             cfg.system_controllers,
             Some(vec!["a".into(), "b".into(), "c".into()])
         );
-    }
 
-    #[test]
-    fn system_controllers_env_beats_file() {
+        // 同一个切分函数：分号也算分隔符，空项要丢掉。
+        assert_eq!(split_list("a,,b"), vec!["a", "b"]);
+        assert_eq!(split_list("  a   b  "), vec!["a", "b"]);
+        assert_eq!(split_list("a;b"), vec!["a", "b"]);
+        assert!(split_list("  ").is_empty());
+
+        // 环境变量 > 文件。
         let toml = "[resources]\nsystem_controllers = [\"from-file\"]";
         let cfg = resolve(&creds(&[]), Some(toml)).unwrap();
         assert_eq!(cfg.system_controllers, Some(vec!["from-file".into()]));
 
         let cfg = resolve(&creds(&[("QQBOT_SYSTEM_CONTROLLERS", "from-env")]), Some(toml)).unwrap();
         assert_eq!(cfg.system_controllers, Some(vec!["from-env".into()]));
-    }
-
-    #[test]
-    fn split_list_drops_blanks() {
-        assert_eq!(split_list("a,,b"), vec!["a", "b"]);
-        assert_eq!(split_list("  a   b  "), vec!["a", "b"]);
-        assert_eq!(split_list("a;b"), vec!["a", "b"]);
-        assert!(split_list("  ").is_empty());
     }
 
     /// 日报的典型配置片段，多个用例共用。
@@ -776,8 +770,10 @@ token = ""
         assert!(blank.daily.is_none());
     }
 
+    /// 日报配置：默认值 → 文件 → 环境变量（环境变量只覆盖它自己那一个键），
+    /// 外加缓存时长的上下界，以及「非法就报错、但没启用时不拦启动」。
     #[test]
-    fn daily_reads_from_file_and_env() {
+    fn daily_sources_bounds_and_loud_errors() {
         let file = resolve(&creds(&[]), Some(DAILY_TOML)).unwrap();
         let d = file.daily.expect("配了 token 就应当启用");
         assert_eq!(d.token, "ft");
@@ -785,19 +781,17 @@ token = ""
         assert_eq!(d.cache, Duration::from_secs(60));
 
         // 环境变量优先，且只覆盖它自己那一个键。
-        let env = resolve(
+        let from_env = resolve(
             &creds(&[("QQBOT_DAILY_TOKEN", "et"), ("QQBOT_DAILY_CACHE_SECS", "5")]),
             Some(DAILY_TOML),
         )
         .unwrap();
-        let d = env.daily.expect("应当启用");
+        let d = from_env.daily.expect("应当启用");
         assert_eq!(d.token, "et");
         assert_eq!(d.cache, Duration::from_secs(5));
         assert_eq!(d.api_url, "https://f.invalid", "未覆盖的键应当保留文件里的值");
-    }
 
-    #[test]
-    fn daily_defaults_and_clamp() {
+        // 只给 token 时，其余走默认值。
         let d = resolve(&creds(&[("QQBOT_DAILY_TOKEN", "t")]), None).unwrap().daily.unwrap();
         assert_eq!(d.api_url, DEFAULT_DAILY_API_URL);
         assert_eq!(d.cache, Duration::from_secs(DEFAULT_DAILY_CACHE_SECS));
@@ -821,10 +815,7 @@ token = ""
         .daily
         .unwrap();
         assert_eq!(d.cache, Duration::from_secs(1));
-    }
 
-    #[test]
-    fn malformed_daily_cache_is_loud() {
         // 「缺失」用默认，「非法」直接报错 —— 与其它键一致。
         let err = resolve(
             &creds(&[("QQBOT_DAILY_TOKEN", "t"), ("QQBOT_DAILY_CACHE_SECS", "abc")]),
@@ -843,22 +834,13 @@ token = ""
         assert!(err.to_string().contains("nope"), "报错应点名未知的键：{err}");
     }
 
+    /// 优先级：环境变量 > `config.toml` > 内置默认值（用 retention 作代表），
+    /// 并顺带盯住「什么都没设」时的那一组默认值。
     #[test]
-    fn env_beats_file() {
-        let cfg = resolve(&creds(&[("QQBOT_RETENTION_DAYS", "10")]), Some("retention_days = 20")).unwrap();
-        assert_eq!(cfg.store.unwrap().retention, Duration::from_secs(10 * DAY_SECS));
-    }
-
-    #[test]
-    fn file_beats_default() {
-        let cfg = resolve(&creds(&[]), Some("retention_days = 20")).unwrap();
-        assert_eq!(cfg.store.unwrap().retention, Duration::from_secs(20 * DAY_SECS));
-    }
-
-    #[test]
-    fn defaults_when_nothing_set() {
+    fn precedence_env_over_file_over_default() {
+        // 只有默认值。
         let cfg = resolve(&creds(&[]), None).unwrap();
-        let store = cfg.store.unwrap();
+        let store = cfg.store.as_ref().unwrap();
         assert_eq!(store.path, PathBuf::from(DEFAULT_DB_PATH));
         assert_eq!(store.retention, Duration::from_secs(DEFAULT_RETENTION_DAYS * DAY_SECS));
         assert_eq!(cfg.log_level, DEFAULT_LOG_LEVEL);
@@ -866,10 +848,31 @@ token = ""
         assert_eq!(cfg.render.timeout, Duration::from_secs(DEFAULT_RENDER_TIMEOUT_SECS));
         // 只有凭据是环境变量给的，所以来源摘要里只应出现环境变量。
         assert_eq!(cfg.sources, "环境变量(QQBOT_APP_ID, QQBOT_APP_SECRET)");
+
+        // 文件压过默认值。
+        let cfg = resolve(&creds(&[]), Some("retention_days = 20")).unwrap();
+        assert_eq!(cfg.store.unwrap().retention, Duration::from_secs(20 * DAY_SECS));
+
+        // 环境变量压过文件。
+        let cfg = resolve(&creds(&[("QQBOT_RETENTION_DAYS", "10")]), Some("retention_days = 20")).unwrap();
+        assert_eq!(cfg.store.unwrap().retention, Duration::from_secs(10 * DAY_SECS));
     }
 
+    /// 各种上界都是功能性代码：`retention_days * DAY_SECS` 是不检查的乘法，
+    /// release 下回绕会把整张表清掉。而「写了但解析不了」必须报错，不能静默回退。
     #[test]
-    fn malformed_env_is_an_error_not_a_silent_default() {
+    fn bounds_are_clamped_and_malformed_values_are_loud() {
+        let cfg = resolve(&creds(&[("QQBOT_RETENTION_DAYS", "99999999")]), None).unwrap();
+        assert_eq!(
+            cfg.store.unwrap().retention,
+            Duration::from_secs(MAX_RETENTION_DAYS * DAY_SECS)
+        );
+
+        // 分片数决定 `SessionRegistry` 内部 Vec 的长度，同样有上界。
+        let cfg = resolve(&creds(&[("QQBOT_SESSION_SHARDS", "99999999")]), None).unwrap();
+        assert_eq!(cfg.session_shards, MAX_SESSION_SHARDS);
+
+        // 非法值要点名那个环境变量。
         let err = resolve(&creds(&[("QQBOT_RETENTION_DAYS", "abc")]), None).unwrap_err();
         assert!(err.to_string().contains("QQBOT_RETENTION_DAYS"), "{err}");
     }
@@ -886,31 +889,14 @@ token = ""
         assert_eq!(cfg.client_secret, "file-sec");
     }
 
+    /// 停用持久化：环境变量置空（并压过文件里的路径）与文件里显式 `db_path = ""` 同义。
     #[test]
     fn empty_db_path_disables_persistence() {
         let cfg = resolve(&creds(&[("QQBOT_DB_PATH", "")]), Some("db_path = \"from-file.db\"")).unwrap();
         assert!(cfg.store.is_none(), "环境变量置空应关闭持久化，并压过文件里的路径");
-    }
 
-    #[test]
-    fn empty_db_path_in_file_disables_persistence() {
         let cfg = resolve(&creds(&[]), Some("db_path = \"\"")).unwrap();
         assert!(cfg.store.is_none());
-    }
-
-    #[test]
-    fn retention_is_clamped() {
-        let cfg = resolve(&creds(&[("QQBOT_RETENTION_DAYS", "99999999")]), None).unwrap();
-        assert_eq!(
-            cfg.store.unwrap().retention,
-            Duration::from_secs(MAX_RETENTION_DAYS * DAY_SECS)
-        );
-    }
-
-    #[test]
-    fn session_shards_is_clamped() {
-        let cfg = resolve(&creds(&[("QQBOT_SESSION_SHARDS", "99999999")]), None).unwrap();
-        assert_eq!(cfg.session_shards, MAX_SESSION_SHARDS);
     }
 
     #[test]
@@ -932,26 +918,27 @@ token = ""
         assert!(cfg.sources.contains("配置文件"), "{}", cfg.sources);
     }
 
+    /// `discover` 的查找顺序：`QQBOT_CONFIG` 指定（**必须存在**）→
+    /// 从 `cwd` 逐级向上找 `config.toml`，最近的那份赢。
     #[test]
-    fn config_path_can_come_from_env() {
+    fn discover_honours_the_explicit_path_and_walks_up() {
         let src = env(&[("QQBOT_CONFIG", "C:\\tmp\\qqbot.toml")]);
         assert_eq!(src.get("QQBOT_CONFIG"), Some("C:\\tmp\\qqbot.toml"));
         // 空串视为未设置，会退回默认查找路径。
         assert_eq!(env(&[("QQBOT_CONFIG", "  ")]).get("QQBOT_CONFIG"), None);
-    }
 
-    /// `QQBOT_CONFIG` 指定的路径**优先，且必须存在**。
-    #[test]
-    fn discover_honours_qqbot_config() {
         let dir = test_dir("explicit");
         // 默认名字的那份也在：显式指定的必须赢。
         std::fs::write(dir.join(CONFIG_FILE), "app_id = \"from-default\"").unwrap();
         let explicit = dir.join("custom.toml");
         std::fs::write(&explicit, "app_id = \"from-explicit\"").unwrap();
 
-        let found = discover(&env(&[("QQBOT_CONFIG", explicit.to_str().unwrap())]), &dir).unwrap();
-        assert_eq!(found.path, explicit, "显式指定的路径应当压过默认查找");
-        assert_eq!(found.config.and_then(|f| f.app_id).as_deref(), Some("from-explicit"));
+        let discovered = discover(&env(&[("QQBOT_CONFIG", explicit.to_str().unwrap())]), &dir).unwrap();
+        assert_eq!(discovered.path, explicit, "显式指定的路径应当压过默认查找");
+        assert_eq!(
+            discovered.config.and_then(|f| f.app_id).as_deref(),
+            Some("from-explicit")
+        );
 
         // 指向不存在的文件必须**报错**：静默回退到默认路径会让「配置没生效」
         // 变成一件完全无法察觉的事。
@@ -960,25 +947,22 @@ token = ""
             .unwrap_err()
             .to_string();
         assert!(err.contains("QQBOT_CONFIG"), "{err}");
-    }
 
-    /// 未设 `QQBOT_CONFIG` 时：从 `cwd` 逐级向上找 `config.toml`，最近的那份赢。
-    #[test]
-    fn discover_walks_up_for_config_toml() {
+        // 未设 `QQBOT_CONFIG` 时：从 `cwd` 逐级向上找 `config.toml`，最近的那份赢。
         let dir = test_dir("walk-up");
         let sub = dir.join("a").join("b");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(dir.join(CONFIG_FILE), "app_id = \"outer\"").unwrap();
 
         // 在子目录里也能找到上层那份 —— 这就是「在子目录里 cargo run」的场景。
-        let found = discover(&env(&[]), &sub).unwrap();
-        assert_eq!(found.path, dir.join(CONFIG_FILE));
-        assert_eq!(found.config.and_then(|f| f.app_id).as_deref(), Some("outer"));
+        let discovered = discover(&env(&[]), &sub).unwrap();
+        assert_eq!(discovered.path, dir.join(CONFIG_FILE));
+        assert_eq!(discovered.config.and_then(|f| f.app_id).as_deref(), Some("outer"));
 
         // 更近的那份赢。
         std::fs::write(sub.join(CONFIG_FILE), "app_id = \"inner\"").unwrap();
-        let found = discover(&env(&[]), &sub).unwrap();
-        assert_eq!(found.path, sub.join(CONFIG_FILE));
-        assert_eq!(found.config.and_then(|f| f.app_id).as_deref(), Some("inner"));
+        let discovered = discover(&env(&[]), &sub).unwrap();
+        assert_eq!(discovered.path, sub.join(CONFIG_FILE));
+        assert_eq!(discovered.config.and_then(|f| f.app_id).as_deref(), Some("inner"));
     }
 }

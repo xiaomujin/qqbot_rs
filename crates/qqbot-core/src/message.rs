@@ -151,23 +151,19 @@ mod tests {
         }])
     }
 
-    /// 契约：Markdown + 键盘必须序列化成 msg_type=2 + markdown + keyboard 三件套。
+    /// 契约：Markdown + 键盘必须序列化成 msg_type=2 + markdown + keyboard 三件套；
+    /// 而普通构造器**不得**凭空带键盘 —— 否则每条文本消息都会多出一个空键盘字段。
     #[test]
-    fn markdown_with_keyboard_serializes_all_three_parts() {
+    fn keyboard_rides_along_with_markdown_only() {
         let req = SendRequest::markdown_with_keyboard(Target::group("G1"), "## 任务详情", pager());
         let v: serde_json::Value = serde_json::to_value(req.to_out_message()).unwrap();
-
         assert_eq!(v["msg_type"], 2, "Markdown 的 msg_type 必须是 2");
         assert_eq!(v["markdown"]["content"], "## 任务详情");
         assert_eq!(
             v["keyboard"]["content"]["rows"][0]["buttons"][0]["action"]["data"],
             "task:x:page:2"
         );
-    }
 
-    /// 普通构造器不得凭空带上键盘 —— 否则每条文本消息都会多出一个空键盘字段。
-    #[test]
-    fn plain_constructors_carry_no_keyboard() {
         let req = SendRequest::markdown(Target::c2c("U1"), "hi");
         assert!(req.keyboard.is_none());
         let v: serde_json::Value = serde_json::to_value(req.to_out_message()).unwrap();

@@ -578,8 +578,9 @@ mod tests {
         }
     }
 
+    /// 两种链接写法都认（裸域名补协议头），链接后面紧跟中文标点也要截干净。
     #[test]
-    fn finds_both_link_forms() {
+    fn finds_links_and_stops_at_chinese_punctuation() {
         assert_eq!(find_link("看看这个"), None);
         assert_eq!(
             find_link("https://www.bilibili.com/video/BV1mokxBtEZh").as_deref(),
@@ -588,10 +589,7 @@ mod tests {
         assert_eq!(find_link("https://b23.tv/abc123").as_deref(), Some("https://b23.tv/abc123"));
         // 裸域名要补协议头。
         assert_eq!(find_link("b23.tv/abc").as_deref(), Some("https://b23.tv/abc"));
-    }
 
-    #[test]
-    fn stops_at_chinese_punctuation() {
         // 链接后面直接跟中文标点、没有空格 —— 很常见的粘贴形式。
         assert_eq!(
             find_link("看这个https://b23.tv/abc123，挺有意思").as_deref(),
@@ -657,11 +655,6 @@ mod tests {
              \n\
              > 2023-11-15 06:13"
         );
-    }
-
-    #[test]
-    fn formats_the_time_to_the_minute() {
-        assert_eq!(format_minute(1_700_000_000, SHANGHAI_OFFSET), "2023-11-15 06:13");
     }
 
     #[test]

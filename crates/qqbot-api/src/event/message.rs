@@ -315,48 +315,29 @@ mod tests {
 
     /// 全量模式下 @机器人 不会被服务端剥离，而是内联成 `<@openid>` 文本。
     /// 实测：`content = "<@0F1E2D3C4B5A69788796A5B4C3D2E1F0> 日报"`（openid 已脱敏）。
+    ///
+    /// `trimmed()` 只剥**开头**的提及（连续的都要剥），正文中间与原样的未闭合尖括号不动。
     #[test]
-    fn trimmed_strips_leading_mention() {
-        let ev: MessageEvent = serde_json::from_str(
-            r#"{"id":"M1","content":"<@0F1E2D3C4B5A69788796A5B4C3D2E1F0> 日报","group_openid":"G1"}"#,
-        )
-        .unwrap();
-        assert_eq!(ev.trimmed(), "日报");
-    }
-
-    #[test]
-    fn trimmed_strips_repeated_mentions() {
-        let ev: MessageEvent = serde_json::from_str(
-            r#"{"id":"M1","content":"<@AAA> <@BBB>   查子弹 7N39","group_openid":"G1"}"#,
-        )
-        .unwrap();
-        assert_eq!(ev.trimmed(), "查子弹 7N39");
-    }
-
-    #[test]
-    fn trimmed_keeps_inline_and_malformed_mentions() {
-        // 正文中间的提及是消息内容的一部分，不能动。
-        let inline: MessageEvent = serde_json::from_str(
-            r#"{"id":"M1","content":"喊 <@AAA> 来","group_openid":"G1"}"#,
-        )
-        .unwrap();
-        assert_eq!(inline.trimmed(), "喊 <@AAA> 来");
-
-        // 没有闭合尖括号时不能死循环，也不能把内容吃掉。
-        let broken: MessageEvent = serde_json::from_str(
-            r#"{"id":"M2","content":"<@unterminated","group_openid":"G1"}"#,
-        )
-        .unwrap();
-        assert_eq!(broken.trimmed(), "<@unterminated");
-    }
-
-    #[test]
-    fn mention_only_message_becomes_empty() {
-        let ev: MessageEvent = serde_json::from_str(
-            r#"{"id":"M1","content":"<@AAA>","group_openid":"G1"}"#,
-        )
-        .unwrap();
-        assert_eq!(ev.trimmed(), "");
+    fn trimmed_strips_leading_mentions_only() {
+        let ev = |raw: &str| -> MessageEvent { serde_json::from_str(raw).unwrap() };
+        for (raw, expected) in [
+            (
+                r#"{"id":"M1","content":"<@0F1E2D3C4B5A69788796A5B4C3D2E1F0> 日报","group_openid":"G1"}"#,
+                "日报",
+            ),
+            (
+                r#"{"id":"M1","content":"<@AAA> <@BBB>   查子弹 7N39","group_openid":"G1"}"#,
+                "查子弹 7N39",
+            ),
+            // 正文中间的提及是消息内容的一部分，不能动。
+            (r#"{"id":"M1","content":"喊 <@AAA> 来","group_openid":"G1"}"#, "喊 <@AAA> 来"),
+            // 没有闭合尖括号时不能死循环，也不能把内容吃掉。
+            (r#"{"id":"M2","content":"<@unterminated","group_openid":"G1"}"#, "<@unterminated"),
+            // 只有提及 → 空串。
+            (r#"{"id":"M1","content":"<@AAA>","group_openid":"G1"}"#, ""),
+        ] {
+            assert_eq!(ev(raw).trimmed(), expected, "{raw}");
+        }
     }
 
     /// 提及替换为**一个空格**再 trim；未闭合的尖括号原样保留。
@@ -424,8 +405,10 @@ mod tests {
         assert_eq!(plain.ark_jump_url(), None, "没有卡片时不能凭空造一个");
     }
 
+    /// 目标推导与发送者：群聊看 `group_openid` + `member_openid`，
+    /// 单聊看 `user_openid`；两样都缺时 `author` 也不能让解析失败。
     #[test]
-    fn parses_group_at_message() {
+    fn message_events_map_to_the_right_target() {
         let raw = r#"{
             "id":"MSG1",
             "author":{"id":"U1","member_openid":"M1","member_role":"admin","username":"小明"},
@@ -439,20 +422,14 @@ mod tests {
         assert_eq!(ev.sender_openid(), Some("M1"));
         assert!(ev.is_admin());
         assert_eq!(ev.trimmed(), "签到");
-    }
 
-    #[test]
-    fn parses_c2c_message_without_group() {
         let raw = r#"{"id":"MSG2","author":{"user_openid":"U2"},"content":"hi"}"#;
         let ev: MessageEvent = serde_json::from_str(raw).unwrap();
         assert!(!ev.is_group());
         assert_eq!(ev.target(), Some(Target::c2c("U2")));
         assert_eq!(ev.sender_openid(), Some("U2"));
         assert!(!ev.is_admin());
-    }
 
-    #[test]
-    fn missing_author_does_not_fail_parse() {
         let ev: MessageEvent = serde_json::from_str(r#"{"id":"X","group_openid":"G"}"#).unwrap();
         assert_eq!(ev.target(), Some(Target::group("G")));
         assert_eq!(ev.sender_openid(), None);
@@ -471,25 +448,41 @@ mod tests {
         assert_eq!(att.content_type.as_deref(), Some("image/jpeg"));
         // 引用附件与「本条消息的附件」是两个来源，不能互相顶替。
         assert!(ev.first_attachment().is_none());
-    }
 
-    #[test]
-    fn quoted_attachments_ignore_other_element_types() {
-        // message_type 不是 103 的元素不是「被引用的消息」，不能当成图源。
-        let ev: MessageEvent = serde_json::from_str(
-            r#"{"id":"M1","msg_elements":[{"message_type":0,"attachments":[{"url":"https://x/a.png"}]}]}"#,
+        let both: MessageEvent = serde_json::from_str(
+            r#"{"id":"M1","attachments":[{"url":"https://example.invalid/own.png"}],"msg_elements":[{"message_type":103,"attachments":[{"url":"https://example.invalid/quoted.png"}]}]}"#,
         )
         .unwrap();
-        assert_eq!(ev.quoted_attachments().count(), 0);
+        assert_eq!(
+            both.first_attachment().and_then(|a| a.url.as_deref()),
+            Some("https://example.invalid/own.png")
+        );
+        assert_eq!(
+            both.quoted_attachments().next().and_then(|a| a.url.as_deref()),
+            Some("https://example.invalid/quoted.png")
+        );
     }
 
+    /// 多个 103 元素（多层引用）按出现顺序展开；非 103 元素与没有附件的 103
+    /// 元素都不算图源。
     #[test]
-    fn quoted_attachments_is_empty_without_attachments() {
+    fn quoted_attachments_flatten_every_103_element() {
         let ev: MessageEvent = serde_json::from_str(
+            r#"{"id":"M1","msg_elements":[
+                 {"message_type":103,"attachments":[{"url":"https://x/1.png"}]},
+                 {"message_type":0,"attachments":[{"url":"https://x/ignored.png"}]},
+                 {"message_type":103,"attachments":[{"url":"https://x/2.png"}]}
+               ]}"#,
+        )
+        .unwrap();
+        let urls: Vec<_> = ev.quoted_attachments().filter_map(|a| a.url.as_deref()).collect();
+        assert_eq!(urls, vec!["https://x/1.png", "https://x/2.png"]);
+
+        let text_only: MessageEvent = serde_json::from_str(
             r#"{"id":"M1","msg_elements":[{"message_type":103,"content":"纯文本"}]}"#,
         )
         .unwrap();
-        assert_eq!(ev.quoted_attachments().count(), 0);
+        assert_eq!(text_only.quoted_attachments().count(), 0);
     }
 
     /// 回归：引用消息里**第一个**附件没有 url 时，迭代器必须能给出第二个。
@@ -504,37 +497,6 @@ mod tests {
         .unwrap();
         let urls: Vec<_> = ev.quoted_attachments().filter_map(|a| a.url.as_deref()).collect();
         assert_eq!(urls, vec!["", "https://example.invalid/real.png"]);
-    }
-
-    /// 多个 103 元素（多层引用）按出现顺序展开。
-    #[test]
-    fn quoted_attachments_flatten_every_103_element() {
-        let ev: MessageEvent = serde_json::from_str(
-            r#"{"id":"M1","msg_elements":[
-                 {"message_type":103,"attachments":[{"url":"https://x/1.png"}]},
-                 {"message_type":0,"attachments":[{"url":"https://x/ignored.png"}]},
-                 {"message_type":103,"attachments":[{"url":"https://x/2.png"}]}
-               ]}"#,
-        )
-        .unwrap();
-        let urls: Vec<_> = ev.quoted_attachments().filter_map(|a| a.url.as_deref()).collect();
-        assert_eq!(urls, vec!["https://x/1.png", "https://x/2.png"]);
-    }
-
-    #[test]
-    fn own_attachment_and_quoted_attachment_are_distinct() {
-        let ev: MessageEvent = serde_json::from_str(
-            r#"{"id":"M1","attachments":[{"url":"https://example.invalid/own.png"}],"msg_elements":[{"message_type":103,"attachments":[{"url":"https://example.invalid/quoted.png"}]}]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            ev.first_attachment().and_then(|a| a.url.as_deref()),
-            Some("https://example.invalid/own.png")
-        );
-        assert_eq!(
-            ev.quoted_attachments().next().and_then(|a| a.url.as_deref()),
-            Some("https://example.invalid/quoted.png")
-        );
     }
 
     #[test]

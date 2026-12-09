@@ -1252,8 +1252,9 @@ mod tests {
         assert_eq!(serde_json::from_str::<ApplySource>(r#""invited""#).unwrap(), ApplySource::Invited);
     }
 
+    /// 两种游标分页：默认不发送 cursor / limit，limit 超上限时夹住。
     #[test]
-    fn join_request_list_query_serializes_cursor_and_limit() {
+    fn list_queries_serialize_cursor_and_clamp_limit() {
         assert_eq!(JoinRequestListQuery::DEFAULT_LIMIT, 20);
         assert_eq!(JoinRequestListQuery::MAX_LIMIT, 50);
 
@@ -1262,6 +1263,12 @@ mod tests {
         assert_eq!(value_of(&q), json!({"cursor": "c1", "limit": 20}));
         // 超过官方上限时夹住，避免服务端拒绝
         assert_eq!(JoinRequestListQuery::default().with_limit(999).limit, Some(50));
+
+        assert_eq!(JoinApprovalStrategyListQuery::DEFAULT_LIMIT, 20);
+        assert_eq!(JoinApprovalStrategyListQuery::MAX_LIMIT, 50);
+        assert_eq!(value_of(&JoinApprovalStrategyListQuery::default()), json!({}));
+        let q = JoinApprovalStrategyListQuery::default().with_cursor("c1").with_limit(7);
+        assert_eq!(value_of(&q), json!({"cursor": "c1", "limit": 7}));
     }
 
     #[test]
@@ -1449,15 +1456,6 @@ mod tests {
     }
 
     #[test]
-    fn join_approval_strategy_list_query_serializes_cursor_and_limit() {
-        assert_eq!(JoinApprovalStrategyListQuery::DEFAULT_LIMIT, 20);
-        assert_eq!(JoinApprovalStrategyListQuery::MAX_LIMIT, 50);
-        assert_eq!(value_of(&JoinApprovalStrategyListQuery::default()), json!({}));
-        let q = JoinApprovalStrategyListQuery::default().with_cursor("c1").with_limit(7);
-        assert_eq!(value_of(&q), json!({"cursor": "c1", "limit": 7}));
-    }
-
-    #[test]
     fn create_strategy_request_and_response_match_doc() {
         assert_eq!(CreateStrategyRequest::MAX_GROUPS, 100);
 
@@ -1575,8 +1573,9 @@ mod tests {
         assert_eq!(resp.updated_at, "2026-08-05T15:45:28+08:00");
     }
 
+    /// `GroupMember` 的两种回包：列表（带游标）与单成员详情。
     #[test]
-    fn group_member_list_response_matches_doc_example() {
+    fn group_member_shapes_match_doc_example() {
         let raw = r#"{
             "members": [
                 {
@@ -1613,10 +1612,7 @@ mod tests {
             value_of(&GroupMemberListQuery::default().with_cursor("c")),
             json!({"cursor": "c"})
         );
-    }
 
-    #[test]
-    fn group_member_info_response_matches_doc_example() {
         let raw = r#"{
           "member_openid": "7A3B9C1D5E2F4A6B8C0D1E3F5A7B9C2D",
           "username": "小明",
@@ -1658,8 +1654,9 @@ mod tests {
         assert!(resp.add_to_member_blacklist_fail_openids.is_empty());
     }
 
+    /// 黑名单：列表回包 + 分页上限（100，比入群申请的 50 宽）+ 增删请求。
     #[test]
-    fn member_blacklist_response_matches_doc_example() {
+    fn member_blacklist_matches_doc() {
         let raw = r#"{
           "users": [
             {
@@ -1679,17 +1676,13 @@ mod tests {
         assert!(!list.users[0].bot);
         assert!(list.is_last_page());
 
-        // 黑名单分页上限是 100（入群申请列表是 50）
         assert_eq!(MemberBlacklistQuery::DEFAULT_LIMIT, 20);
         assert_eq!(MemberBlacklistQuery::MAX_LIMIT, 100);
         assert_eq!(MemberBlacklistQuery::default().with_limit(500).limit, Some(100));
         assert_eq!(value_of(&MemberBlacklistQuery::default()), json!({}));
         let q = MemberBlacklistQuery::default().with_cursor("c2").with_limit(100);
         assert_eq!(value_of(&q), json!({"cursor": "c2", "limit": 100}));
-    }
 
-    #[test]
-    fn member_blacklist_request_and_response_match_doc() {
         assert_eq!(MemberBlacklistRequest::MAX_MEMBERS_PER_CALL, 20);
 
         let add = MemberBlacklistRequest::add(vec!["7A3B9C1D5E2F4A6B8C0D1E3F5A7B9C2D".into()]);

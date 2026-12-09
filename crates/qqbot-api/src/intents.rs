@@ -78,14 +78,12 @@ impl std::fmt::Display for Intents {
 mod tests {
     use super::*;
 
+    /// 位值来自官方协议文档；组合与判定走位运算。
     #[test]
-    fn group_and_c2c_bit_is_25() {
+    fn bits_and_union_follow_the_protocol() {
         assert_eq!(Intents::GROUP_AND_C2C_EVENT.bits(), 1 << 25);
         assert_eq!(Intents::GROUP_AND_C2C_EVENT.bits(), 33_554_432);
-    }
 
-    #[test]
-    fn union_and_contains() {
         let i = Intents::GROUP_AND_C2C_EVENT | Intents::INTERACTION;
         assert!(i.contains(Intents::GROUP_AND_C2C_EVENT));
         assert!(i.contains(Intents::INTERACTION));

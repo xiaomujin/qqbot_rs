@@ -469,8 +469,10 @@ mod tests {
         assert_eq!(command_title(cmd(false, None), "小明"), "本群近期词云");
     }
 
+    /// 分词：中文出真词、ASCII 成词、中英混排不粘连，单字 / 标点 / 单个 ASCII
+    /// 字符这些信息量太低的碎片一律丢掉。
     #[test]
-    fn segments_chinese_into_real_words() {
+    fn tokenizes_real_words_only() {
         let j = Jieba::new();
         let t = tokenize(&j, "群里的大家早上好呀");
         for word in ["群里", "大家", "早上好"] {
@@ -479,6 +481,20 @@ mod tests {
         // 单字虚词应被过滤
         assert!(!t.contains(&"的".to_string()), "{t:?}");
         assert!(!t.contains(&"呀".to_string()), "{t:?}");
+
+        let t = tokenize(&j, "hello world Rust");
+        assert!(t.contains(&"hello".to_string()));
+        assert!(t.contains(&"world".to_string()));
+        assert!(t.contains(&"rust".to_string()));
+
+        let t = tokenize(&j, "我在用 rust 写机器人");
+        assert!(t.contains(&"rust".to_string()), "{t:?}");
+        assert!(t.contains(&"机器人".to_string()), "{t:?}");
+
+        assert!(tokenize(&j, "的 了 ，。！？").is_empty(), "单字与标点不应产生 token");
+        assert!(tokenize(&j, "，。！？  ").is_empty());
+        assert_eq!(tokenize(&j, "abc"), vec!["abc".to_string()]);
+        assert!(tokenize(&j, "a").is_empty(), "单个 ASCII 字符信息量太低");
     }
 
     /// 回归：这些全是二元组滑窗的产物，不是词。
@@ -489,32 +505,6 @@ mod tests {
         for junk in ["天天", "气真", "真不"] {
             assert!(!t.contains(&junk.to_string()), "出现伪词 {junk}: {t:?}");
         }
-    }
-
-    #[test]
-    fn tokenizes_ascii_words() {
-        let j = Jieba::new();
-        let t = tokenize(&j, "hello world Rust");
-        assert!(t.contains(&"hello".to_string()));
-        assert!(t.contains(&"world".to_string()));
-        assert!(t.contains(&"rust".to_string()));
-    }
-
-    #[test]
-    fn separates_cjk_and_ascii_runs() {
-        let j = Jieba::new();
-        let t = tokenize(&j, "我在用 rust 写机器人");
-        assert!(t.contains(&"rust".to_string()), "{t:?}");
-        assert!(t.contains(&"机器人".to_string()), "{t:?}");
-    }
-
-    #[test]
-    fn drops_single_cjk_char_and_punctuation() {
-        let j = Jieba::new();
-        assert!(tokenize(&j, "的 了 ，。！？").is_empty(), "单字与标点不应产生 token");
-        assert!(tokenize(&j, "，。！？  ").is_empty());
-        assert_eq!(tokenize(&j, "abc"), vec!["abc".to_string()]);
-        assert!(tokenize(&j, "a").is_empty(), "单个 ASCII 字符信息量太低");
     }
 
     #[test]

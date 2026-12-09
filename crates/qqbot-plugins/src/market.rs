@@ -291,7 +291,8 @@ mod tests {
         }
     }
 
-    /// 列表：每件两行，第二行有商人价、跳蚤价与可点的「详情」。
+    /// 列表：每件两行，第二行有商人价、跳蚤价与可点的「详情」；
+    /// 被截断时要说明条数，缺跳蚤价要说「无数据」而不是显示 0。
     #[test]
     fn list_puts_name_prices_and_clickable_detail() {
         let md = render_list(&[item("5447a9cd4bdc2dbd208b4567", "colt-m4a1", Some("柯尔特 M4A1"))], 1);
@@ -302,18 +303,12 @@ mod tests {
         assert!(md.contains("text=\"%E8%B7%B3%E8%9A%A4%20"), "点一下要插入「跳蚤 <id>」: {md}");
         assert!(md.contains('\u{200B}'), "行末要有零宽空格，否则不换行: {md}");
         assert!(!md.contains("匹配"), "没被截断就不该提条数: {md}");
-    }
 
-    #[test]
-    fn list_says_when_it_truncated() {
         let items: Vec<TarkovItem> = (0..10).map(|i| bare(&format!("id{i}"), "s")).collect();
         let md = render_list(&items, 137);
         assert!(md.starts_with("匹配 137 件，显示前 10 件"), "要说明被截断: {md}");
         assert!(md.contains("补个关键词"), "{md}");
-    }
 
-    #[test]
-    fn list_says_when_there_is_no_flea_data() {
         let md = render_list(&[bare("i1", "slick")], 1);
         assert!(md.contains("无跳蚤数据"), "缺价要说清楚，不能显示 0: {md}");
     }

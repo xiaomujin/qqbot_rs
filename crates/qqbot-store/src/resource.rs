@@ -1503,8 +1503,9 @@ mod tests {
         }
     }
 
+    /// 订阅幂等（重复订阅不算新增，但会刷新昵称），退订如实报告有没有删到行。
     #[tokio::test]
-    async fn subscribe_is_idempotent_and_refreshes_the_name() {
+    async fn bili_subscribe_is_idempotent_and_unsubscribe_reports_removal() {
         let s = store();
         assert!(s.bili_subscribe("123", "G1", "旧名字").await.unwrap(), "首次订阅应当是新增");
         assert!(!s.bili_subscribe("123", "G1", "新名字").await.unwrap(), "重复订阅不该算新增");
@@ -1512,19 +1513,15 @@ mod tests {
         let list = s.bili_subscriptions("G1").await.unwrap();
         assert_eq!(list.len(), 1, "重复订阅不该产生第二行: {list:?}");
         assert_eq!(list[0].name, "新名字", "昵称应当被刷新");
-    }
 
-    #[tokio::test]
-    async fn unsubscribe_reports_whether_anything_was_removed() {
-        let s = store();
-        s.bili_subscribe("123", "G1", "甲").await.unwrap();
         assert!(s.bili_unsubscribe("123", "G1").await.unwrap(), "删掉了一条应当返回 true");
         assert!(!s.bili_unsubscribe("123", "G1").await.unwrap(), "本来就没有应当返回 false");
         assert!(s.bili_subscriptions("G1").await.unwrap().is_empty());
     }
 
+    /// 订阅按群隔离；`all_bili_subscriptions` 每行都带群 id 并按群排序。
     #[tokio::test]
-    async fn subscriptions_are_scoped_to_the_group() {
+    async fn bili_subscriptions_are_scoped_to_the_group() {
         let s = store();
         s.bili_subscribe("123", "G1", "甲").await.unwrap();
         s.bili_subscribe("123", "G2", "甲").await.unwrap();
@@ -1535,47 +1532,36 @@ mod tests {
         assert_eq!(s.bili_subscriptions("G2").await.unwrap().len(), 1);
         assert!(s.bili_subscriptions("G3").await.unwrap().is_empty());
 
+        let all = s.all_bili_subscriptions().await.unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].0, "G1", "应当按群排序，供推送任务按群聚合");
+        assert_eq!(all[2].0, "G2");
+
         // 退订只影响本群。
         s.bili_unsubscribe("123", "G1").await.unwrap();
         assert_eq!(s.bili_subscriptions("G1").await.unwrap().len(), 1);
         assert_eq!(s.bili_subscriptions("G2").await.unwrap().len(), 1, "别的群不该被影响");
     }
 
+    /// 配字只能被本会话的本人取一次：取过即删，跨目标 / 跨发送者都拿不到。
     #[tokio::test]
-    async fn all_subscriptions_carry_the_group() {
-        let s = store();
-        s.bili_subscribe("123", "G1", "甲").await.unwrap();
-        s.bili_subscribe("456", "G2", "乙").await.unwrap();
-        let all = s.all_bili_subscriptions().await.unwrap();
-        assert_eq!(all.len(), 2);
-        assert_eq!(all[0].0, "G1", "应当按群排序，供推送任务按群聚合");
-        assert_eq!(all[1].0, "G2");
-    }
-
-    #[tokio::test]
-    async fn caption_round_trips_and_is_consumed_once() {
+    async fn caption_roundtrips_is_consumed_once_and_is_scoped() {
         let s = store();
         assert!(s.take_caption("G1", "U1", 300).await.unwrap().is_none(), "没设过就是 None");
 
-        s.set_caption("G1", "U1", "你好").await.unwrap();
-        assert_eq!(s.take_caption("G1", "U1", 300).await.unwrap().as_deref(), Some("你好"));
+        s.set_caption("G1", "U1", "甲的话").await.unwrap();
+        assert!(s.take_caption("G2", "U1", 300).await.unwrap().is_none(), "会话之间不能串");
+        assert!(s.take_caption("G1", "U2", 300).await.unwrap().is_none(), "不能拿别人的");
+        assert_eq!(s.take_caption("G1", "U1", 300).await.unwrap().as_deref(), Some("甲的话"));
         assert!(
             s.take_caption("G1", "U1", 300).await.unwrap().is_none(),
             "取过一次之后就该没了"
         );
     }
 
+    /// 过期的配字既不能返回、也要顺手删掉；purge 只清比 cutoff 更旧的条目。
     #[tokio::test]
-    async fn caption_is_scoped_to_target_and_sender() {
-        let s = store();
-        s.set_caption("G1", "U1", "甲的话").await.unwrap();
-        assert!(s.take_caption("G2", "U1", 300).await.unwrap().is_none(), "会话之间不能串");
-        assert!(s.take_caption("G1", "U2", 300).await.unwrap().is_none(), "不能拿别人的");
-        assert_eq!(s.take_caption("G1", "U1", 300).await.unwrap().as_deref(), Some("甲的话"));
-    }
-
-    #[tokio::test]
-    async fn stale_caption_is_dropped_but_still_deleted() {
+    async fn expired_captions_are_dropped_and_purged_on_the_boundary() {
         let s = store();
         s.set_caption("G1", "U1", "过期了").await.unwrap();
         // ttl 为 0：写入时刻已经「过期」。
@@ -1584,11 +1570,7 @@ mod tests {
             s.take_caption("G1", "U1", 300).await.unwrap().is_none(),
             "过期的也要删掉，否则下一张图会莫名被配字"
         );
-    }
 
-    #[tokio::test]
-    async fn purge_removes_only_stale_captions() {
-        let s = store();
         s.set_caption("G1", "U1", "新的").await.unwrap();
         // cutoff = now - 300，刚写入的条目比它新，不该被清。
         assert_eq!(s.purge_captions(300).await.unwrap(), 0, "没过期的不该被清");
@@ -1622,8 +1604,9 @@ mod tests {
         }
     }
 
+    /// 整表替换是快照语义（上游删掉的条目不能留），另加按 id 取详情。
     #[tokio::test]
-    async fn ammo_replace_is_a_full_snapshot() {
+    async fn ammo_replace_is_a_snapshot_and_lookup_by_id() {
         let s = store();
         assert_eq!(s.ammo_count().await.unwrap(), 0, "一开始是空的");
 
@@ -1632,6 +1615,11 @@ mod tests {
             .unwrap();
         assert_eq!(s.ammo_count().await.unwrap(), 2);
 
+        let bp = s.get_ammo("a1").await.unwrap().expect("按 id 应当查得到");
+        assert_eq!(bp.normalized_name, "545x39mm-bp");
+        assert_eq!(bp.penetration_power, 37, "数值字段要完整取回");
+        assert!(s.get_ammo("不存在").await.unwrap().is_none(), "查不到是 None，不是错误");
+
         // 第二次导入只有一条：旧的两条必须消失，不能留下上游已删的条目。
         s.replace_ammo(vec![ammo("a3", "762x39mm-ps", 26)]).await.unwrap();
         assert_eq!(s.ammo_count().await.unwrap(), 1);
@@ -1639,8 +1627,9 @@ mod tests {
         assert_eq!(all[0].normalized_name, "762x39mm-ps");
     }
 
+    /// 多个片段必须**全部**命中；顶部「匹配 N 发」与列表条数同源。
     #[tokio::test]
-    async fn ammo_search_requires_every_token() {
+    async fn ammo_search_requires_every_token_and_count_matches() {
         let s = store();
         s.replace_ammo(vec![
             ammo("a1", "545x39mm-bp", 37),
@@ -1660,6 +1649,11 @@ mod tests {
 
         // 查不到就是空，不是全表
         assert!(s.search_ammo(vec!["不存在".into()], 10).await.unwrap().is_empty());
+
+        // 计数与列表必须来自同一段条件。
+        assert_eq!(s.count_ammo(vec!["545".into()]).await.unwrap(), 2);
+        assert_eq!(s.count_ammo(vec!["545".into(), "bp".into()]).await.unwrap(), 1);
+        assert_eq!(s.count_ammo(vec!["不存在".into()]).await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -1668,36 +1662,6 @@ mod tests {
         let items: Vec<Ammo> = (0..20).map(|i| ammo(&format!("a{i}"), &format!("545x39mm-{i:02}"), i)).collect();
         s.replace_ammo(items).await.unwrap();
         assert_eq!(s.search_ammo(vec!["545".into()], 5).await.unwrap().len(), 5);
-    }
-
-    #[tokio::test]
-    async fn ammo_detail_lookup_by_id() {
-        let s = store();
-        s.replace_ammo(vec![ammo("a1", "545x39mm-bp", 37), ammo("a2", "556x45mm-m855", 31)])
-            .await
-            .unwrap();
-
-        let bp = s.get_ammo("a1").await.unwrap().expect("按 id 应当查得到");
-        assert_eq!(bp.normalized_name, "545x39mm-bp");
-        assert_eq!(bp.penetration_power, 37, "数值字段要完整取回");
-        assert!(s.get_ammo("不存在").await.unwrap().is_none(), "查不到是 None，不是错误");
-    }
-
-    #[tokio::test]
-    async fn ammo_count_matches_the_search() {
-        let s = store();
-        s.replace_ammo(vec![
-            ammo("a1", "545x39mm-bp", 37),
-            ammo("a2", "545x39mm-ps", 20),
-            ammo("a3", "556x45mm-m855", 31),
-        ])
-        .await
-        .unwrap();
-
-        // 顶部「匹配 N 发」与列表条数必须来自同一段条件。
-        assert_eq!(s.count_ammo(vec!["545".into()]).await.unwrap(), 2);
-        assert_eq!(s.count_ammo(vec!["545".into(), "bp".into()]).await.unwrap(), 1);
-        assert_eq!(s.count_ammo(vec!["不存在".into()]).await.unwrap(), 0);
     }
 
     fn task(id: &str, slug: &str, trader: &str, level: i64) -> TarkovTaskDetail {
@@ -1746,15 +1710,18 @@ mod tests {
         }
     }
 
+    /// 整表替换 + 中文名与英文 slug 都要能查到（用户打哪个取决于上游有没有语言包）。
     #[tokio::test]
-    async fn task_replace_and_search() {
+    async fn task_replace_search_matches_slug_and_chinese_name() {
         let s = store();
         assert_eq!(s.task_count().await.unwrap(), 0);
 
+        let mut first = task("k3", "first-in-line", "prapor", 1);
+        first.task.name_zh = Some("彻夜难眠".into());
         s.replace_tasks(vec![
             task("k1", "gunsmith-part-1", "mechanic", 5),
             task("k2", "gunsmith-part-2", "mechanic", 10),
-            task("k3", "first-in-line", "prapor", 1),
+            first,
         ])
         .await
         .unwrap();
@@ -1767,89 +1734,23 @@ mod tests {
         assert_eq!(one[0].trader, "mechanic");
         assert_eq!(one[0].min_level, 10);
 
+        // 中文名与 slug 都能命中同一条。
+        assert_eq!(s.search_tasks(vec!["first".into()], 10).await.unwrap().len(), 1);
+        let zh = s.search_tasks(vec!["彻夜".into()], 10).await.unwrap();
+        assert_eq!(zh.len(), 1, "中文名也要能查到: {zh:?}");
+        assert_eq!(zh[0].normalized_name, "first-in-line");
+
+        // 查不到就是空，不是全表。
+        assert!(s.search_tasks(vec!["不存在".into()], 10).await.unwrap().is_empty());
+
         // 整表替换：第二次只剩一条。
         s.replace_tasks(vec![task("k9", "only-one", "prapor", 1)]).await.unwrap();
         assert_eq!(s.task_count().await.unwrap(), 1);
     }
 
-    fn item(id: &str, slug: &str, avg: Option<i64>) -> TarkovItem {
-        TarkovItem {
-            id: id.into(),
-            normalized_name: slug.into(),
-            name_zh: None,
-            base_price: 1000,
-            last_low_price: avg.map(|v| v - 10),
-            avg24h_price: avg,
-            low24h_price: avg.map(|v| v - 100),
-            high24h_price: avg.map(|v| v + 100),
-            change_48h: Some(215),
-            change_48h_percent: Some(0.4),
-            offer_count: Some(20),
-            sell_trader_name: Some("Prapor".into()),
-            sell_trader_price: Some(8278),
-            min_level_flea: 25,
-            grid_w: 1,
-            grid_h: 1,
-            weight: 1.5,
-            icon_url: Some(format!("https://assets/{id}-icon.webp")),
-            image_url: Some(format!("https://assets/{id}-grid.webp")),
-            wiki_link: Some("https://wiki/x".into()),
-            dev_link: Some("https://tarkov.dev/item/x".into()),
-            last_scan: Some(1_700_000_000),
-        }
-    }
-
+    /// 子表要跟着主表一起进出、顺序必须保住；替换时旧任务的子表也要清掉。
     #[tokio::test]
-    async fn item_replace_search_and_get_by_id() {
-        let s = store();
-        assert_eq!(s.item_count().await.unwrap(), 0);
-
-        s.replace_items(vec![
-            item("5447a9cd4bdc2dbd208b4567", "colt-m4a1-556x45-assault-rifle", Some(93642)),
-            item("5c0e53c886f7744a13f54933", "slick-body-armor", None),
-        ])
-        .await
-        .unwrap();
-        assert_eq!(s.item_count().await.unwrap(), 2);
-
-        let found = s.search_items(vec!["m4a1".into()], "m4a1".into(), 10).await.unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].avg24h_price, Some(93642), "数值字段要完整取回");
-
-        // 按 id 精确取：这是 B3 详情视图走的路。
-        let by_id = s.get_item("5447a9cd4bdc2dbd208b4567").await.unwrap();
-        assert_eq!(by_id.unwrap().normalized_name, "colt-m4a1-556x45-assault-rifle");
-        assert!(s.get_item("不存在的id").await.unwrap().is_none());
-
-        // 缺价要真的存成 NULL，不能变成 0。
-        let slick = s.search_items(vec!["slick".into()], "slick".into(), 10).await.unwrap();
-        assert_eq!(slick[0].avg24h_price, None);
-        assert_eq!(slick[0].base_price, 1000, "商人价仍在");
-    }
-
-    /// 相关性排序：完全匹配 > 前缀 > 其它；`count_items` 与检索条件必须一致。
-    #[tokio::test]
-    async fn item_search_ranks_matches_and_counts_them() {
-        let s = store();
-        let mut exact = item("i1", "aaa-magazine", Some(1000));
-        exact.name_zh = Some("弹匣".into());
-        let mut prefix = item("i2", "bbb-magazine-60", Some(2000));
-        prefix.name_zh = Some("弹匣 60 发".into());
-        let mut other = item("i3", "ccc-thing", Some(3000));
-        other.name_zh = Some("别的东西".into());
-        // 刻意乱序插入：排序只能来自 SQL，不能来自插入顺序。
-        s.replace_items(vec![prefix, other, exact]).await.unwrap();
-
-        let found = s.search_items(vec!["弹匣".into()], "弹匣".into(), 10).await.unwrap();
-        assert_eq!(found.len(), 2, "只有两件带「弹匣」: {found:?}");
-        assert_eq!(found[0].name_zh.as_deref(), Some("弹匣"), "完全匹配要排第一");
-        assert_eq!(s.count_items(vec!["弹匣".into()]).await.unwrap(), 2);
-        assert_eq!(s.count_items(vec!["没有这个".into()]).await.unwrap(), 0);
-    }
-
-    /// 子表要跟着主表一起进出，且顺序必须保住。
-    #[tokio::test]
-    async fn task_detail_roundtrips_children_in_order() {
+    async fn task_detail_roundtrips_children_and_replaces_them() {
         let s = store();
         let mut detail = task("k1", "first-in-line", "prapor", 1);
         // 顺序是渲染的序号来源，插进去乱序取出来必须还是原序。
@@ -1905,45 +1806,89 @@ mod tests {
         assert_eq!(got.fails[0].task_name, "第三只眼");
         assert_eq!(got.fails[0].status, "complete");
 
+        // 整表替换要连子表一起清掉 —— 否则删掉的任务会留下孤儿目标。
+        s.replace_tasks(vec![task("k2", "b", "prapor", 1)]).await.unwrap();
+        assert!(s.task_detail("k1".into()).await.unwrap().is_none(), "旧任务要没了");
+        assert_eq!(s.task_detail("k2".into()).await.unwrap().unwrap().objectives.len(), 1);
+
         // 不存在的 id 是 None，而不是空壳。
         assert!(s.task_detail("nope".into()).await.unwrap().is_none());
     }
 
-    /// 整表替换要连子表一起清掉 —— 否则删掉的任务会留下孤儿目标。
-    #[tokio::test]
-    async fn replace_tasks_clears_children_too() {
-        let s = store();
-        s.replace_tasks(vec![task("k1", "a", "prapor", 1)]).await.unwrap();
-        assert_eq!(s.task_detail("k1".into()).await.unwrap().unwrap().objectives.len(), 1);
-
-        s.replace_tasks(vec![task("k2", "b", "prapor", 1)]).await.unwrap();
-        assert!(s.task_detail("k1".into()).await.unwrap().is_none(), "旧任务要没了");
-        assert_eq!(s.task_detail("k2".into()).await.unwrap().unwrap().objectives.len(), 1);
+    fn item(id: &str, slug: &str, avg: Option<i64>) -> TarkovItem {
+        TarkovItem {
+            id: id.into(),
+            normalized_name: slug.into(),
+            name_zh: None,
+            base_price: 1000,
+            last_low_price: avg.map(|v| v - 10),
+            avg24h_price: avg,
+            low24h_price: avg.map(|v| v - 100),
+            high24h_price: avg.map(|v| v + 100),
+            change_48h: Some(215),
+            change_48h_percent: Some(0.4),
+            offer_count: Some(20),
+            sell_trader_name: Some("Prapor".into()),
+            sell_trader_price: Some(8278),
+            min_level_flea: 25,
+            grid_w: 1,
+            grid_h: 1,
+            weight: 1.5,
+            icon_url: Some(format!("https://assets/{id}-icon.webp")),
+            image_url: Some(format!("https://assets/{id}-grid.webp")),
+            wiki_link: Some("https://wiki/x".into()),
+            dev_link: Some("https://tarkov.dev/item/x".into()),
+            last_scan: Some(1_700_000_000),
+        }
     }
 
-    /// 中文名与英文 slug 都要能查到 —— 用户打哪个取决于上游有没有语言包。
+    /// 相关性排序：完全匹配 > 前缀 > 其它；`count_items` 与检索条件必须一致。
     #[tokio::test]
-    async fn task_search_matches_both_slug_and_chinese_name() {
+    async fn item_replace_ranks_matches_and_gets_by_id() {
         let s = store();
-        let mut a = task("k1", "first-in-line", "prapor", 1);
-        a.task.name_zh = Some("彻夜难眠".into());
-        let b = task("k2", "gunsmith-part-1", "mechanic", 5);
-        s.replace_tasks(vec![a, b]).await.unwrap();
+        assert_eq!(s.item_count().await.unwrap(), 0);
 
-        // 英文 slug
-        assert_eq!(s.search_tasks(vec!["first".into()], 10).await.unwrap().len(), 1);
-        // 中文名
-        let zh = s.search_tasks(vec!["彻夜".into()], 10).await.unwrap();
-        assert_eq!(zh.len(), 1, "中文名也要能查到: {zh:?}");
-        assert_eq!(zh[0].normalized_name, "first-in-line");
-        // 没有中文名的条目不受影响
-        assert_eq!(s.search_tasks(vec!["gunsmith".into()], 10).await.unwrap().len(), 1);
-        // 查不到就是空
-        assert!(s.search_tasks(vec!["不存在".into()], 10).await.unwrap().is_empty());
+        s.replace_items(vec![
+            item("5447a9cd4bdc2dbd208b4567", "colt-m4a1-556x45-assault-rifle", Some(93642)),
+            item("5c0e53c886f7744a13f54933", "slick-body-armor", None),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(s.item_count().await.unwrap(), 2);
+
+        let found = s.search_items(vec!["m4a1".into()], "m4a1".into(), 10).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].avg24h_price, Some(93642), "数值字段要完整取回");
+
+        // 按 id 精确取：这是 B3 详情视图走的路。
+        let by_id = s.get_item("5447a9cd4bdc2dbd208b4567").await.unwrap();
+        assert_eq!(by_id.unwrap().normalized_name, "colt-m4a1-556x45-assault-rifle");
+        assert!(s.get_item("不存在的id").await.unwrap().is_none());
+
+        // 缺价要真的存成 NULL，不能变成 0。
+        let slick = s.search_items(vec!["slick".into()], "slick".into(), 10).await.unwrap();
+        assert_eq!(slick[0].avg24h_price, None);
+        assert_eq!(slick[0].base_price, 1000, "商人价仍在");
+
+        let mut exact = item("i1", "aaa-magazine", Some(1000));
+        exact.name_zh = Some("弹匣".into());
+        let mut prefix = item("i2", "bbb-magazine-60", Some(2000));
+        prefix.name_zh = Some("弹匣 60 发".into());
+        let mut other = item("i3", "ccc-thing", Some(3000));
+        other.name_zh = Some("别的东西".into());
+        // 刻意乱序插入：排序只能来自 SQL，不能来自插入顺序。
+        s.replace_items(vec![prefix, other, exact]).await.unwrap();
+
+        let found = s.search_items(vec!["弹匣".into()], "弹匣".into(), 10).await.unwrap();
+        assert_eq!(found.len(), 2, "只有两件带「弹匣」: {found:?}");
+        assert_eq!(found[0].name_zh.as_deref(), Some("弹匣"), "完全匹配要排第一");
+        assert_eq!(s.count_items(vec!["弹匣".into()]).await.unwrap(), 2);
+        assert_eq!(s.count_items(vec!["没有这个".into()]).await.unwrap(), 0);
     }
 
+    /// 写入后按 id 读回；同名再写是覆盖（同一行、关键词不重复登记）。
     #[tokio::test]
-    async fn upsert_then_get_roundtrip() {
+    async fn upsert_roundtrips_and_updates_in_place() {
         let s = store();
         let id = s
             .upsert(spec(ResourceScope::Group, "G1", "地图", "/img/map.png"))
@@ -1955,28 +1900,31 @@ mod tests {
         assert_eq!(got.owner_id, "G1");
         assert_eq!(got.path, PathBuf::from("/img/map.png"));
         assert_eq!(got.file_type, 1);
-    }
 
-    #[tokio::test]
-    async fn upsert_same_name_updates_in_place() {
-        let s = store();
-        let first = s.upsert(spec(ResourceScope::Group, "G1", "地图", "/a.png")).await.unwrap();
         let second = s.upsert(spec(ResourceScope::Group, "G1", "地图", "/b.png")).await.unwrap();
-        assert_eq!(first, second, "同名应当覆盖而不是新增");
+        assert_eq!(id, second, "同名应当覆盖而不是新增");
         assert_eq!(s.get(second).await.unwrap().unwrap().path, PathBuf::from("/b.png"));
         assert_eq!(s.keywords().await.unwrap().len(), 1, "关键词不应重复登记");
     }
 
+    /// 同名关键词可以并存于不同归属（各群各一份、群与系统各一份）。
     #[tokio::test]
-    async fn same_keyword_may_exist_in_different_groups() {
+    async fn same_keyword_coexists_across_owners() {
         let s = store();
         s.upsert(spec(ResourceScope::Group, "G1", "地图", "/g1.png")).await.unwrap();
         s.upsert(spec(ResourceScope::Group, "G2", "地图", "/g2.png")).await.unwrap();
         assert_eq!(s.keywords().await.unwrap().len(), 2, "两个群各自持有一份同名关键词");
+
+        s.upsert(spec(ResourceScope::System, SYSTEM_OWNER, "地图", "/s.png"))
+            .await
+            .unwrap();
+        // 群与系统各持一份，触发时由插件决定优先级。
+        assert_eq!(s.keywords().await.unwrap().len(), 3);
     }
 
+    /// 同一归属内重复登记关键词必须被拒绝；系统归属也要走同一套判定。
     #[tokio::test]
-    async fn duplicate_keyword_in_same_scope_is_rejected() {
+    async fn duplicate_keyword_is_rejected_per_scope() {
         let s = store();
         s.upsert(spec(ResourceScope::Group, "G1", "地图", "/a.png")).await.unwrap();
         let other = s.upsert(spec(ResourceScope::Group, "G1", "别的", "/b.png")).await.unwrap();
@@ -1986,15 +1934,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("已被占用"), "应拒绝同群内重复关键词: {err:#}");
-    }
 
-    #[tokio::test]
-    async fn system_resources_share_one_owner_slot() {
-        let s = store();
         s.upsert(spec(ResourceScope::System, SYSTEM_OWNER, "地图", "/sys.png"))
             .await
             .unwrap();
-        let other = s
+        let sys_other = s
             .upsert(spec(ResourceScope::System, SYSTEM_OWNER, "别的", "/sys2.png"))
             .await
             .unwrap();
@@ -2002,21 +1946,10 @@ mod tests {
         // 这条断言是 NULL 陷阱的回归：owner_id 若用 NULL，
         // 三列主键会失效，下面这次插入就会悄悄成功。
         let err = s
-            .add_keyword("地图", ResourceScope::System, SYSTEM_OWNER, other)
+            .add_keyword("地图", ResourceScope::System, SYSTEM_OWNER, sys_other)
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("已被占用"), "{err:#}");
-    }
-
-    #[tokio::test]
-    async fn same_keyword_coexists_across_group_and_system() {
-        let s = store();
-        s.upsert(spec(ResourceScope::Group, "G1", "地图", "/g.png")).await.unwrap();
-        s.upsert(spec(ResourceScope::System, SYSTEM_OWNER, "地图", "/s.png"))
-            .await
-            .unwrap();
-        // 群与系统各持一份，触发时由插件决定优先级。
-        assert_eq!(s.keywords().await.unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -2048,53 +1981,36 @@ mod tests {
         assert_eq!(s.list(ResourceScope::System, SYSTEM_OWNER).await.unwrap().len(), 1);
     }
 
+    /// 设置键值与控制者名单的读写；坏名单退回空表（不让启动失败），空名单是合法状态。
     #[tokio::test]
-    async fn settings_roundtrip() {
-        let s = store();
-        assert!(s.get_setting("nope").await.unwrap().is_none());
-        s.set_setting("k", "v1").await.unwrap();
-        assert_eq!(s.get_setting("k").await.unwrap().as_deref(), Some("v1"));
-        s.set_setting("k", "v2").await.unwrap();
-        assert_eq!(s.get_setting("k").await.unwrap().as_deref(), Some("v2"));
-    }
-
-    /// 名单坏掉时退回空表，而不是让启动失败。
-    #[tokio::test]
-    async fn system_controllers_decode_failure_falls_back_to_empty() {
+    async fn settings_and_system_controllers_roundtrip() {
         let s = store();
         // 建库会播种默认控制者，先确认这份默认值能被解出来。
         assert_eq!(
             s.system_controllers().await.unwrap(),
             vec![DEFAULT_SYSTEM_CONTROLLER.to_string()]
         );
-
         s.set_setting(SYSTEM_CONTROLLERS_KEY, "{ 不是数组 }").await.unwrap();
         assert!(
             s.system_controllers().await.unwrap().is_empty(),
             "解析失败应当退回空表，而不是把错误抛给调用方"
         );
-    }
 
-    /// 写入后读回。
-    #[tokio::test]
-    async fn system_controllers_roundtrip() {
-        let s = store();
         let list = vec!["a".to_string(), "b".to_string()];
         s.set_system_controllers(&list).await.unwrap();
         assert_eq!(s.system_controllers().await.unwrap(), list);
+        assert!(s.is_system_controller("a").await.unwrap(), "名单里的应当命中");
+        assert!(!s.is_system_controller("c").await.unwrap(), "名单外的不该命中");
 
         // 空列表是合法状态（「删掉最后一个控制者」），不该被默认值顶回来。
         s.set_system_controllers(&[]).await.unwrap();
         assert!(s.system_controllers().await.unwrap().is_empty());
-    }
 
-    /// `is_system_controller` 命中与不命中。
-    #[tokio::test]
-    async fn is_system_controller_hits_and_misses() {
-        let s = store();
-        s.set_system_controllers(&["a".to_string()]).await.unwrap();
-        assert!(s.is_system_controller("a").await.unwrap());
-        assert!(!s.is_system_controller("b").await.unwrap());
+        assert!(s.get_setting("nope").await.unwrap().is_none());
+        s.set_setting("k", "v1").await.unwrap();
+        assert_eq!(s.get_setting("k").await.unwrap().as_deref(), Some("v1"));
+        s.set_setting("k", "v2").await.unwrap();
+        assert_eq!(s.get_setting("k").await.unwrap().as_deref(), Some("v2"));
     }
 
     #[tokio::test]

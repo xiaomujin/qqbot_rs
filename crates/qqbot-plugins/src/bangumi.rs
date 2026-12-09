@@ -186,6 +186,7 @@ mod tests {
 </div>
 "#;
 
+    /// 标题与集数是成对取出来的，标题里的 HTML 实体要还原（`&amp;` → `&`）。
     #[test]
     fn parses_title_and_episode_pairs() {
         let items = parse_updates(FIXTURE);
@@ -193,11 +194,6 @@ mod tests {
         assert_eq!(items[0].0, "柔光魔女股份有限公司 第二季");
         assert_eq!(items[0].1, "第12集(完结)");
         assert_eq!(items[1].1, "第01集");
-    }
-
-    #[test]
-    fn unescapes_html_entities_in_titles() {
-        let items = parse_updates(FIXTURE);
         assert_eq!(items[1].0, "转生贵族 & 鉴定", "标题里的 &amp; 要还原");
     }
 

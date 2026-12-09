@@ -362,20 +362,30 @@ mod tests {
 
         let st = s.stats();
         assert!(st.hits >= 1, "第二次应命中缓存: {st:?}");
+
+        // 内联 SVG 走同一条队列，倍率同样取服务默认值。
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40"><rect width="60" height="40" fill="#00ff00"/></svg>"##;
+        let img = s.render_svg(svg).await.unwrap();
+        assert_eq!((img.width, img.height), (120, 80));
     }
 
-
     /// 几何断言：渲染出来的像素尺寸必须正好是 `card.width() × card.height()`
-    /// 再乘输出倍率。
+    /// 再乘输出倍率，且长文卡必须自己把倍率降到放得下的档位。
     ///
     /// 这一条是本次重构**新得到**的能力：以前高度是各插件自己算的，
     /// 算错只会让页脚压住最后一行 —— 渲染照样成功，没有任何东西会失败。
     /// 现在几何由 `Card` 一处负责，这条测试把它钉住。
     ///
+    /// 长文卡那一半钉的是「渲染直接失败」：`MAX_DIMENSION` 限的是输出像素，
+    /// 30 行约 2000 用户坐标，2.0 会变成 4000+ 刚好越界 —— 那种失败在群里
+    /// 表现为「日报发不出来」，日志里只有一句 `BadSize`。
+    ///
     /// 超时按仓库既有约定放宽到 120 秒：debug 下渲染慢 25~31 倍，
     /// 几十个测试并行时 5 秒会偶发超时（见 AGENTS.md §1）。
     #[tokio::test]
     async fn render_card_pixels_match_the_card_geometry() {
+        use crate::svg::MAX_DIMENSION;
+
         let s = RenderService::new(RenderConfig {
             workers: 2,
             timeout: Duration::from_secs(120),
@@ -398,41 +408,24 @@ mod tests {
             (card.width * 2, card.height() * 2),
             "渲染尺寸必须与 Card 算出来的几何一致"
         );
-    }
 
-    /// 长文卡（早报那种 30 行）走 `lines.svg`，并且倍率由卡片自己降到 1.5。
-    ///
-    /// 这条钉的是「渲染直接失败」：`MAX_DIMENSION` 限的是输出像素，
-    /// 30 行约 2000 用户坐标，2.0 会变成 4000+ 刚好越界 —— 那种失败在群里
-    /// 表现为「日报发不出来」，日志里只有一句 `BadSize`。
-    #[tokio::test]
-    async fn longform_card_fits_the_hard_limit_with_a_lower_scale() {
-        use crate::svg::MAX_DIMENSION;
-
-        let s = RenderService::new(RenderConfig {
-            workers: 2,
-            timeout: Duration::from_secs(120),
-            cache_capacity: 16,
-            default_scale: 2.0,
-            queue_capacity: 8,
-        });
-        let card = Card::new("每日60秒读懂世界")
+        let longform = Card::new("每日60秒读懂世界")
             .subtitle("星期二")
             .stamp("2026-11-17")
             .paragraph("字".repeat(33 * 30))
             .note("【微语】有人记得你的喜好");
-        assert_eq!(card.template(), "lines.svg");
-        assert!(card.height() * 2 > MAX_DIMENSION, "这张卡本来就该放不下 2.0");
+        assert_eq!(longform.template(), "lines.svg");
+        assert!(longform.height() * 2 > MAX_DIMENSION, "这张卡本来就该放不下 2.0");
 
-        let scale = card.fit_scale(2.0);
+        let scale = longform.fit_scale(2.0);
         assert_eq!(scale, 1.5);
 
-        let img = s.render_card(&card).await.unwrap();
+        let img = s.render_card(&longform).await.unwrap();
         assert_eq!(
             (img.width, img.height),
             (
-                (card.width as f32 * scale).round() as u32,
-                (card.height() as f32 * scale).round() as u32
+                (longform.width as f32 * scale).round() as u32,
+                (longform.height() as f32 * scale).round() as u32
             ),
             "像素尺寸必须正好是几何 × 降下来的倍率"
         );
@@ -456,13 +449,5 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, d);
-    }
-
-    #[tokio::test]
-    async fn renders_inline_svg() {
-        let s = svc();
-        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40"><rect width="60" height="40" fill="#00ff00"/></svg>"##;
-        let img = s.render_svg(svg).await.unwrap();
-        assert_eq!((img.width, img.height), (120, 80));
     }
 }

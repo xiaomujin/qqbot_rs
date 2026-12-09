@@ -583,12 +583,13 @@ fn ensure_tarkov_tables(conn: &Connection) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// 版本不符（旧库或更新的库）必须**原地报错**，且不得把新表建进旧库。
+    /// 版本把关：版本不符（旧库 / 更新的库）、`meta` 在而版本行不在、版本值损坏，
+    /// 三种状态都必须**原地报错**，且不得把新表建进旧库。
     ///
-    /// 「不建表」是这个新规则的一半：如果先执行 `DDL` 再判版本，
+    /// 「不建表」是这个规则的一半：如果先执行 `DDL` 再判版本，
     /// 旧库会被顺手建上一堆形状不一致的新表 —— 报错之后它更没人敢碰了。
     #[test]
-    fn mismatched_version_errors_without_creating_tables() {
+    fn bad_schema_version_errors_without_creating_tables() {
         for v in [SCHEMA_VERSION - 1, SCHEMA_VERSION + 1] {
             let conn = Connection::open_in_memory().unwrap();
             conn.execute_batch(&format!(
@@ -601,28 +602,11 @@ mod tests {
             assert!(err.contains("删掉 data/qqbot.db"), "版本 {v} 应提示删库重建: {err}");
             assert!(!table_exists(&conn, "messages").unwrap(), "版本 {v} 时不该建表");
         }
-    }
 
-    #[test]
-    fn migrate_is_idempotent() {
-        let conn = Connection::open_in_memory().unwrap();
-        migrate(&conn).unwrap();
-        migrate(&conn).unwrap();
-        migrate(&conn).unwrap();
-        let v: String = conn
-            .query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(v, SCHEMA_VERSION.to_string());
-        // 表必须建出来 —— 重复调用不会把它建第二遍（IF NOT EXISTS）。
-        assert!(table_exists(&conn, "messages").unwrap());
-    }
-
-    /// 回归：「`meta` 表在、版本行不在」**不是**新库。
-    ///
-    /// 当成新库的后果很隐蔽：`CREATE TABLE IF NOT EXISTS` 修不了已存在表的形状，
-    /// 版本却被写成当前值 —— 库看起来一切正常，直到运行期报 `no such column`。
-    #[test]
-    fn meta_without_version_row_is_an_error_not_a_fresh_db() {
+        // 回归：「`meta` 表在、版本行不在」**不是**新库。
+        //
+        // 当成新库的后果很隐蔽：`CREATE TABLE IF NOT EXISTS` 修不了已存在表的形状，
+        // 版本却被写成当前值 —— 库看起来一切正常，直到运行期报 `no such column`。
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
             .unwrap();
@@ -633,15 +617,12 @@ mod tests {
         // 症状是运维看到句子中间二十来个空格。测试钉住「渲染出来的文案是干净的」。
         assert!(!err.contains("  "), "报错文案里不该有连续空格（续行反斜杠丢了？）: {err}");
         assert!(!table_exists(&conn, "messages").unwrap(), "不该把表建进这个库");
-    }
 
-    /// 回归：损坏的 schema_version 必须报出**真实原因**。
-    ///
-    /// 修复前 `.ok()` 会把「查询失败」和「值不是整数」一起吞成 None，
-    /// 于是走进裸 INSERT 撞上 meta.key 主键约束，最终只报一句
-    /// "UNIQUE constraint failed" —— 而 main 会因此静默把整个持久化降级掉。
-    #[test]
-    fn corrupt_schema_version_reports_a_real_error() {
+        // 回归：损坏的 schema_version 必须报出**真实原因**。
+        //
+        // 修复前 `.ok()` 会把「查询失败」和「值不是整数」一起吞成 None，
+        // 于是走进裸 INSERT 撞上 meta.key 主键约束，最终只报一句
+        // "UNIQUE constraint failed" —— 而 main 会因此静默把整个持久化降级掉。
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
         conn.execute(
@@ -653,6 +634,28 @@ mod tests {
         let err = format!("{:#}", migrate(&conn).unwrap_err());
         assert!(err.contains("不是整数"), "应指出真实原因，实际: {err}");
         assert!(!err.contains("UNIQUE"), "不应退化成主键冲突: {err}");
+    }
+
+    #[test]
+    fn migrate_is_idempotent_and_enforces_scope_check() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let v: String = conn
+            .query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION.to_string());
+        // 表必须建出来 —— 重复调用不会把它建第二遍（IF NOT EXISTS）。
+        assert!(table_exists(&conn, "messages").unwrap());
+
+        // scope 只允许 group/c2c：model 里的 `as_str` 与这条 CHECK 是同一份契约。
+        let r = conn.execute(
+            "INSERT INTO messages(id, scope, target_id, event_name, content, created_at)
+             VALUES('M1','channel','X','E','c',0)",
+            [],
+        );
+        assert!(r.is_err(), "scope 只允许 group/c2c");
     }
 
     /// 组版本不符时：**只**重建那十张可再生表，消息历史与设置原样保留。
@@ -719,16 +722,5 @@ mod tests {
         )
         .unwrap();
     }
-
-    #[test]
-    fn schema_check_constraint_rejects_unknown_scope() {
-        let conn = Connection::open_in_memory().unwrap();
-        migrate(&conn).unwrap();
-        let r = conn.execute(
-            "INSERT INTO messages(id, scope, target_id, event_name, content, created_at)
-             VALUES('M1','channel','X','E','c',0)",
-            [],
-        );
-        assert!(r.is_err(), "scope 只允许 group/c2c");
-    }
 }
+

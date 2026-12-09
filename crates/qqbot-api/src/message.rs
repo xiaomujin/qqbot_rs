@@ -644,11 +644,26 @@ pub struct InteractionResponse {
 mod tests {
     use super::*;
 
+    /// 三个枚举的取值都是官方表格里的字面量，一次覆盖。
     #[test]
-    fn msg_type_values_match_docs() {
+    fn enum_values_match_docs() {
         assert_eq!(MsgType::Text.as_u8(), 0);
         assert_eq!(MsgType::Markdown.as_u8(), 2);
         assert_eq!(MsgType::Media.as_u8(), 7);
+
+        assert_eq!(StreamInputState::Generating.as_u8(), 1);
+        assert_eq!(StreamInputState::Finished.as_u8(), 10);
+        assert_eq!(StreamInputState::from(10u8), StreamInputState::Finished);
+        assert_eq!(StreamInputState::from(1u8), StreamInputState::Generating);
+        // 未知值兜底为「生成中」，不能 panic
+        assert_eq!(StreamInputState::from(200u8), StreamInputState::Generating);
+
+        assert_eq!(InteractionCode::Success.as_u8(), 0);
+        assert_eq!(InteractionCode::Failed.as_u8(), 1);
+        assert_eq!(InteractionCode::Frequent.as_u8(), 2);
+        assert_eq!(InteractionCode::Duplicate.as_u8(), 3);
+        assert_eq!(InteractionCode::NoPermission.as_u8(), 4);
+        assert_eq!(InteractionCode::AdminOnly.as_u8(), 5);
     }
 
     #[test]
@@ -698,10 +713,8 @@ mod tests {
         );
         // 首片必须**不带** stream_msg_id
         assert!(v.get("stream_msg_id").is_none());
-    }
 
-    #[test]
-    fn stream_continuation_carries_the_stream_msg_id() {
+        // 续片则必须带上它，并且用结束片的 input_state。
         let m = StreamMessage::chunk(2, StreamInputState::Finished, StreamContentType::Markdown, "最终结果")
             .with_stream_msg_id("a1b2c3d4")
             .with_msg_id("ROBOT1.0_x")
@@ -720,16 +733,6 @@ mod tests {
         assert_eq!(r.id.as_deref(), Some("a1b2c3d4-e5f6-7890-abcd-ef1234567890"));
         assert_eq!(r.ext_info.and_then(|e| e.ref_idx).as_deref(), Some("REFIDX_xxxxxxxxxxxxxxx=="));
         assert_eq!(r.remain_msg_len, None, "可选字段缺失不能报错");
-    }
-
-    #[test]
-    fn stream_input_state_maps_both_ways() {
-        assert_eq!(StreamInputState::Generating.as_u8(), 1);
-        assert_eq!(StreamInputState::Finished.as_u8(), 10);
-        assert_eq!(StreamInputState::from(10u8), StreamInputState::Finished);
-        assert_eq!(StreamInputState::from(1u8), StreamInputState::Generating);
-        // 未知值兜底为「生成中」，不能 panic
-        assert_eq!(StreamInputState::from(200u8), StreamInputState::Generating);
     }
 
     #[test]
@@ -753,16 +756,6 @@ mod tests {
         // 官方响应是 {}，字段缺失时应落到默认的成功
         let empty: InteractionResponse = serde_json::from_str("{}").unwrap();
         assert_eq!(empty.code, InteractionCode::Success);
-    }
-
-    #[test]
-    fn interaction_codes_match_the_doc_table() {
-        assert_eq!(InteractionCode::Success.as_u8(), 0);
-        assert_eq!(InteractionCode::Failed.as_u8(), 1);
-        assert_eq!(InteractionCode::Frequent.as_u8(), 2);
-        assert_eq!(InteractionCode::Duplicate.as_u8(), 3);
-        assert_eq!(InteractionCode::NoPermission.as_u8(), 4);
-        assert_eq!(InteractionCode::AdminOnly.as_u8(), 5);
     }
 
     // ---------- 键盘 ----------

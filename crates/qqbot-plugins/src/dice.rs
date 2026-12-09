@@ -173,24 +173,21 @@ impl Handler for DicePlugin {
 mod tests {
     use super::*;
 
+    /// `NdM` 记法：省略数量就是 1 颗（`d6` 等于 `1d6`），非法输入一律 None。
     #[test]
-    fn parses_standard_specs() {
+    fn parses_specs_and_defaults_the_count_to_one() {
         assert_eq!(parse_spec("3d6"), Some((3, 6)));
         assert_eq!(parse_spec("1D100"), Some((1, 100)));
         assert_eq!(parse_spec("2d20"), Some((2, 20)));
-    }
-
-    #[test]
-    fn omitted_count_means_one_die() {
         // 标准记法：`d6` 就是 `1d6`。改动前这里会静默掉回 1d100。
         assert_eq!(parse_spec("d6"), Some((1, 6)));
         assert_eq!(parse_spec("D20"), Some((1, 20)));
         assert_eq!(parse_roll(".r d6"), Some(Roll::Ndm { count: 1, faces: 6 }));
         assert_eq!(parse_roll("骰子 D100"), Some(Roll::Ndm { count: 1, faces: 100 }));
-        // 面数缺失或为 0 仍然拒绝
-        assert_eq!(parse_spec("d"), None);
-        assert_eq!(parse_spec("d0"), None);
-        assert_eq!(parse_spec("0d6"), None, "数量 0 依然非法");
+        // 面数缺失或为 0、数量为 0、压根不是 NdM：都不接受。
+        for bad in ["d", "d0", "0d6", "3d0", "abc", ""] {
+            assert_eq!(parse_spec(bad), None, "不该接受：{bad}");
+        }
     }
 
     #[test]
@@ -249,35 +246,20 @@ mod tests {
         assert!(range.ends_with("**"), "{range}");
     }
 
+    /// 区间参数：一个数就是 `1..=n`，两个数自动排序，非数字与离谱上界一律拒绝。
     #[test]
-    fn single_number_means_one_to_n() {
+    fn parses_ranges() {
         assert_eq!(parse_range(&["100"]), Some((1, 100)));
         assert_eq!(parse_range(&["0"]), Some((0, 1)), "0 也应当能算出区间");
         assert_eq!(parse_range(&["-5"]), Some((-5, 1)));
-    }
-
-    #[test]
-    fn two_numbers_are_sorted() {
         assert_eq!(parse_range(&["5", "10"]), Some((5, 10)));
         assert_eq!(parse_range(&["10", "5"]), Some((5, 10)), "用户不必记住谁大谁小");
         assert_eq!(parse_range(&["-5", "5"]), Some((-5, 5)));
-    }
-
-    #[test]
-    fn range_rejects_non_numbers_and_absurd_bounds() {
         assert_eq!(parse_range(&[]), None);
         assert_eq!(parse_range(&["abc"]), None);
         assert_eq!(parse_range(&["1", "abc"]), None);
         // 超过上限会让 `max - min + 1` 在 i64 上回绕。
         assert_eq!(parse_range(&["99999999999"]), None);
         assert_eq!(parse_range(&["-99999999999"]), None);
-    }
-
-    #[test]
-    fn rejects_garbage() {
-        assert_eq!(parse_spec("abc"), None);
-        assert_eq!(parse_spec("0d6"), None);
-        assert_eq!(parse_spec("3d0"), None);
-        assert_eq!(parse_spec(""), None);
     }
 }

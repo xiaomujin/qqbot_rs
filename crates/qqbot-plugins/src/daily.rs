@@ -601,14 +601,10 @@ mod tests {
         assert_eq!(with_token("https://a/b?format=json", "T"), "https://a/b?format=json&token=T");
     }
 
+    /// 海报地址优先取 `image`，缺失时退回 `head_image`。
     #[test]
-    fn picks_image_from_real_response() {
-        let url = pick_image_url(FIXTURE).unwrap();
-        assert_eq!(url, "https://file.alapi.cn/60s/202609281790613210.png");
-    }
-
-    #[test]
-    fn falls_back_to_head_image() {
+    fn picks_the_poster_from_either_field() {
+        assert_eq!(pick_image_url(FIXTURE).unwrap(), "https://file.alapi.cn/60s/202609281790613210.png");
         let body = r#"{"code":200,"data":{"head_image":"https://x/h.png"}}"#;
         assert_eq!(pick_image_url(body).unwrap(), "https://x/h.png");
     }
@@ -635,6 +631,7 @@ mod tests {
             r#"{"code":400,"message":"token 无效"}"#,
             r#"{"code":500,"message":"服务异常"}"#,
             r#"{"code":200,"data":{}}"#,
+            r#"{"code":200,"data":{"date":"x"}}"#,
             r#"{"code":200}"#,
             "not json",
         ] {
@@ -659,13 +656,6 @@ mod tests {
         for attempt in 0..delays.len() {
             assert_eq!(retry_delay(&delays, attempt, false), None);
         }
-    }
-
-    #[test]
-    fn rejects_missing_image() {
-        assert!(pick_image_url(r#"{"code":200,"data":{"date":"x"}}"#).is_err());
-        assert!(pick_image_url(r#"{"code":200}"#).is_err());
-        assert!(pick_image_url("not json").is_err());
     }
 
     /// 没有图**不算**解析失败：早报剩下那些文字照样能排版。
@@ -809,120 +799,190 @@ mod tests {
         (base, handle)
     }
 
-    /// 退避路径的端到端覆盖：第一次 429、第二次 200、第三次取图 —— 应当成功。
+    /// 重试策略：只有 429 会退避重试，重试用尽后仍把上游那句话交给用户。
+    ///
+    /// 三档共用一条脚本骨架，差别只在「服务器回什么」与「退避序列多长」：
+    /// - 429 之后重试成功（上游用业务码表达限流，HTTP 仍是 200 —— 线上那个 429）；
+    /// - 400 一次都不重试（token 无效重试一万次也还是无效）；
+    /// - 429 退避用尽（不能变成一句「未知错误」）。
     ///
     /// 退避序列传 0 秒：真睡 1 秒的重试没人愿意在测试里等，
     /// 而这里要盯的是「重试真的发生了」而不是「等得准不准」。
     #[tokio::test]
-    async fn retries_after_rate_limiting() {
-        let (base, handle) = scripted_server(|base| {
-            vec![
-                // 上游用业务码表达限流，HTTP 仍是 200 —— 这正是线上的那个 429。
-                r#"{"code":429,"message":"请求次数过多，请稍后再试"}"#.to_string(),
-                format!(r#"{{"code":200,"data":{{"image":"{base}/daily.png"}}}}"#),
-                "FAKE-DAILY-LONG-IMAGE".to_string(),
-            ]
-        })
-        .await;
+    async fn retry_policy_only_covers_rate_limiting() {
+        /// 上游用业务码表达限流，HTTP 仍是 200。
+        const LIMITED: &str = r#"{"code":429,"message":"请求次数过多，请稍后再试"}"#;
 
-        let plugin = DailyPlugin::new(
-            DailyConfig {
-                api_url: format!("{base}/api/zaobao"),
-                token: "test-token".to_string(),
-                cache: Duration::from_secs(60),
-            },
-            crate::http::build_client().expect("构建 HTTP 客户端"),
-        )
-        .with_retry_delays(&[Duration::ZERO]);
-
-        let fetched = plugin.fetch().await.expect("限流之后应当重试成功");
-        match fetched {
-            Fetched::Image { bytes, file_name } => {
-                assert_eq!(bytes, b"FAKE-DAILY-LONG-IMAGE");
-                assert_eq!(file_name, "daily.png");
-            }
-            Fetched::Card(card) => panic!("应当拿到图：{}", card.title),
+        #[derive(Clone, Copy)]
+        enum Script {
+            /// 429 → 200 → 图片本体。
+            Retried,
+            /// 业务失败，只回一条。
+            Business,
+            /// 一直限流，重试用尽。
+            Exhausted,
         }
-        handle.await.expect("mock 服务器任务不应 panic");
+
+        // (说明, 脚本, 退避序列, 期望的错误片段；None 表示应当成功拿到图)
+        for (what, script, delays, expect_err) in [
+            ("429 之后重试成功", Script::Retried, &[Duration::ZERO][..], None),
+            (
+                "400 不重试",
+                Script::Business,
+                &[Duration::ZERO, Duration::ZERO][..],
+                Some("code=400"),
+            ),
+            (
+                "429 用尽",
+                Script::Exhausted,
+                &[Duration::ZERO, Duration::ZERO][..],
+                Some("code=429"),
+            ),
+        ] {
+            let (base, handle) = scripted_server(move |base| match script {
+                Script::Retried => vec![
+                    LIMITED.to_string(),
+                    format!(r#"{{"code":200,"data":{{"image":"{base}/daily.png"}}}}"#),
+                    "FAKE-DAILY-LONG-IMAGE".to_string(),
+                ],
+                Script::Business => vec![r#"{"code":400,"message":"token 无效"}"#.to_string()],
+                Script::Exhausted => {
+                    vec![LIMITED.to_string(), LIMITED.to_string(), LIMITED.to_string()]
+                }
+            })
+            .await;
+
+            let plugin = DailyPlugin::new(
+                DailyConfig {
+                    api_url: format!("{base}/api/zaobao"),
+                    token: "test-token".to_string(),
+                    cache: Duration::from_secs(60),
+                },
+                crate::http::build_client().expect("构建 HTTP 客户端"),
+            )
+            .with_retry_delays(delays);
+
+            match expect_err {
+                None => match plugin.fetch().await.expect("限流之后应当重试成功") {
+                    Fetched::Image { bytes, file_name } => {
+                        assert_eq!(bytes, b"FAKE-DAILY-LONG-IMAGE", "{what}");
+                        assert_eq!(file_name, "daily.png", "{what}");
+                    }
+                    Fetched::Card(card) => panic!("{what}：应当拿到图，实际是卡片 {}", card.title),
+                },
+                Some(fragment) => {
+                    // 服务器只准备了该有的那几条响应：真多打一次就会连到已关闭的端口，
+                    // 错误文案会变成「请求失败：…」而不是上游那句话。
+                    let err = plugin.fetch().await.unwrap_err();
+                    assert!(err.contains(fragment), "{what}：应当保留上游错误：{err}");
+                }
+            }
+            handle.await.expect("mock 服务器任务不应 panic");
+        }
     }
 
-    /// 重试用尽后退回上一次成功的图 —— 用户不该因为一条限流就拿不到早报。
+    /// 刷新失败时的兜底：**只能**退回上一次那张图，而且有陈旧时限。
     ///
-    /// `cache` 传 0 秒：每次调用都会判定过期、必须去刷新，
-    /// 这样才能把「刷新失败 → 退回旧图」这段单独逼出来。
-    #[tokio::test]
-    async fn serves_the_stale_image_when_refreshing_fails() {
-        let limited = r#"{"code":429,"message":"请求次数过多，请稍后再试"}"#.to_string();
-        let (base, handle) = scripted_server(move |base| {
-            vec![
-                // 第一次：正常拿到图。
-                format!(r#"{{"code":200,"data":{{"image":"{base}/a.png"}}}}"#),
-                "FIRST-IMAGE".to_string(),
-                // 第二次：接口限流，重试一次仍是限流。
-                limited.clone(),
-                limited.clone(),
-            ]
-        })
-        .await;
-
-        let plugin = DailyPlugin::new(
-            DailyConfig {
-                api_url: format!("{base}/api/zaobao"),
-                token: "test-token".to_string(),
-                cache: Duration::ZERO,
-            },
-            crate::http::build_client().expect("构建 HTTP 客户端"),
-        )
-        .with_retry_delays(&[Duration::ZERO]);
-
-        let Content::Image(first, name) = plugin.content().await.expect("第一次应当成功") else {
-            panic!("第一次应当是图");
-        };
-        assert_eq!(first.as_slice(), b"FIRST-IMAGE");
-        assert_eq!(name, "daily.png");
-
-        let Content::Image(stale, name) = plugin.content().await.expect("刷新失败也要把上次的图发出去")
-        else {
-            panic!("应当退回旧图");
-        };
-        assert_eq!(stale.as_slice(), b"FIRST-IMAGE");
-        assert_eq!(name, "daily.png");
-        handle.await.expect("mock 服务器任务不应 panic");
-    }
-
-    /// 旧图不能无限期兜底。
+    /// 三档共用一条脚本骨架（先成功一次，再连续两次限流），差别只在
+    /// 「第一次拿到的是什么」与「陈旧时限」：
+    /// - 时限内：把上次的图交出去（用户不该因为一条限流就拿不到早报）；
+    /// - 超过 [`STALE_IMAGE_MAX_AGE`]：直接报错。线上那次发的就是 46 小时前那张 ——
+    ///   宁可失败，也不要发一张没人知道是哪天的图；
+    /// - 缓存里只有卡片：卡片是按当天内容画的，隔一天再发就是「日期不对」，
+    ///   所以它**不**算「旧图」（2026-11-19 那次事故换了来源而已）。
     ///
-    /// 这里把时限压到 0：与上一条同样的脚本（先成功、后限流），差别只在
-    /// [`STALE_IMAGE_MAX_AGE`]。线上那次发的就是 46 小时前那张 ——
-    /// 超过时限宁可直接报错，也不要发一张没人知道是哪天的图。
+    /// `cache` 传 0 秒：每次调用都会判定过期、必须去刷新，这样才能把
+    /// 「刷新失败 → 兜底」这段单独逼出来。
     #[tokio::test]
-    async fn refuses_the_stale_image_after_the_limit() {
-        let limited = r#"{"code":429,"message":"请求次数过多，请稍后再试"}"#.to_string();
-        let (base, handle) = scripted_server(move |base| {
-            vec![
-                format!(r#"{{"code":200,"data":{{"image":"{base}/a.png"}}}}"#),
-                "FIRST-IMAGE".to_string(),
-                limited.clone(),
-                limited.clone(),
-            ]
-        })
-        .await;
+    async fn the_stale_backstop_covers_images_only() {
+        const LIMITED: &str = r#"{"code":429,"message":"请求次数过多，请稍后再试"}"#;
 
-        let plugin = DailyPlugin::new(
-            DailyConfig {
-                api_url: format!("{base}/api/zaobao"),
-                token: "test-token".to_string(),
-                cache: Duration::ZERO,
-            },
-            crate::http::build_client().expect("构建 HTTP 客户端"),
-        )
-        .with_retry_delays(&[Duration::ZERO])
-        .with_stale_max_age(Duration::ZERO);
+        #[derive(Clone, Copy)]
+        enum First {
+            /// 第一次正常拿到图（脚本里多一条图片本体）。
+            Image,
+            /// 第一次图床连不上（`127.0.0.1:1`），只能拿到卡片。
+            Card,
+        }
 
-        assert!(matches!(plugin.content().await, Ok(Content::Image(..))), "第一次应当成功");
-        let err = plugin.content().await.expect_err("超过时限就不能再退回旧图");
-        assert!(err.contains("code=429"), "应当把上游那句话交出去：{err}");
-        handle.await.expect("mock 服务器任务不应 panic");
+        #[derive(Clone, Copy)]
+        enum Expect {
+            /// 第二次应当把上次那张图发出去。
+            StaleImage,
+            /// 第二次应当报出上游那句话。
+            Refused,
+        }
+
+        for (what, first, stale_max_age, expect) in [
+            ("限流后退回上一次的图", First::Image, None, Expect::StaleImage),
+            ("超过时限就不再退回", First::Image, Some(Duration::ZERO), Expect::Refused),
+            ("卡片不能当旧图退回", First::Card, None, Expect::Refused),
+        ] {
+            let (base, handle) = scripted_server(move |base| {
+                let mut replies = vec![match first {
+                    First::Image => format!(r#"{{"code":200,"data":{{"image":"{base}/a.png"}}}}"#),
+                    First::Card => {
+                        r#"{"code":200,"data":{"date":"2026-11-19","news":["1、甲"],"image":"http://127.0.0.1:1/poster.png"}}"#.to_string()
+                    }
+                }];
+                if matches!(first, First::Image) {
+                    replies.push("FIRST-IMAGE".to_string());
+                }
+                // 刷新：第一次重试仍限流，于是放弃并走兜底。
+                replies.push(LIMITED.to_string());
+                replies.push(LIMITED.to_string());
+                replies
+            })
+            .await;
+
+            let mut plugin = DailyPlugin::new(
+                DailyConfig {
+                    api_url: format!("{base}/api/zaobao"),
+                    token: "test-token".to_string(),
+                    cache: Duration::ZERO,
+                },
+                crate::http::build_client().expect("构建 HTTP 客户端"),
+            )
+            .with_retry_delays(&[Duration::ZERO]);
+            if let Some(age) = stale_max_age {
+                plugin = plugin.with_stale_max_age(age);
+            }
+
+            match first {
+                First::Image => {
+                    let Content::Image(bytes, name) =
+                        plugin.content().await.expect("第一次应当成功")
+                    else {
+                        panic!("{what}：第一次应当是图");
+                    };
+                    assert_eq!(bytes.as_slice(), b"FIRST-IMAGE", "{what}");
+                    assert_eq!(name, "daily.png", "{what}");
+                }
+                First::Card => assert!(
+                    matches!(plugin.content().await, Ok(Content::Card(..))),
+                    "{what}：第一次应当是卡片"
+                ),
+            }
+
+            match expect {
+                Expect::StaleImage => {
+                    let Content::Image(stale, name) = plugin
+                        .content()
+                        .await
+                        .expect("刷新失败也要把上次的图发出去")
+                    else {
+                        panic!("{what}：应当退回旧图");
+                    };
+                    assert_eq!(stale.as_slice(), b"FIRST-IMAGE", "{what}");
+                    assert_eq!(name, "daily.png", "{what}");
+                }
+                Expect::Refused => {
+                    let err = plugin.content().await.expect_err("没有可用的旧图时必须报错");
+                    assert!(err.contains("code=429"), "{what}：应当把上游那句话交出去：{err}");
+                }
+            }
+            handle.await.expect("mock 服务器任务不应 panic");
+        }
     }
 
     /// 图下不下来都不影响早报：图床连不上时**画一张卡片**（不再发文字版）。
@@ -991,86 +1051,6 @@ mod tests {
         handle.await.expect("mock 服务器任务不应 panic");
     }
 
-    /// 缓存里只有卡片时，**不**拿它当「旧图」退回。
-    ///
-    /// 卡片是按当天内容画的：图床挂掉那天缓存下来的卡片，隔一天再发出去就是
-    /// 「日期不对」的图 —— 2026-11-19 那次事故换了来源而已。
-    #[tokio::test]
-    async fn does_not_serve_a_stale_card_as_the_old_image() {
-        let limited = r#"{"code":429,"message":"请求次数过多，请稍后再试"}"#.to_string();
-        let (base, handle) = scripted_server(move |_| {
-            vec![
-                // 第一次：图床连不上（127.0.0.1:1），于是拿到卡片。
-                r#"{"code":200,"data":{"date":"2026-11-19","news":["1、甲"],"image":"http://127.0.0.1:1/poster.png"}}"#.to_string(),
-                // 第二次：刷新时限流。
-                limited.clone(),
-                limited.clone(),
-            ]
-        })
-        .await;
-
-        let plugin = DailyPlugin::new(
-            DailyConfig {
-                api_url: format!("{base}/api/zaobao"),
-                token: "test-token".to_string(),
-                cache: Duration::ZERO,
-            },
-            crate::http::build_client().expect("构建 HTTP 客户端"),
-        )
-        .with_retry_delays(&[Duration::ZERO]);
-
-        assert!(matches!(plugin.content().await, Ok(Content::Card(..))), "第一次应当是卡片");
-        let err = plugin.content().await.expect_err("卡片不能当旧图退回");
-        assert!(err.contains("code=429"), "应当把上游那句话交出去：{err}");
-        handle.await.expect("mock 服务器任务不应 panic");
-    }
-
-    /// 非限流错误不许重试：token 无效重试一万次也还是无效。
-    ///
-    /// 服务器只准备了**一条**响应 —— 真重试了就会连到已关闭的端口，
-    /// 错误文案会变成「请求失败：…」而不是上游那句话。
-    #[tokio::test]
-    async fn does_not_retry_business_errors() {
-        let (base, handle) =
-            scripted_server(|_| vec![r#"{"code":400,"message":"token 无效"}"#.to_string()]).await;
-
-        let plugin = DailyPlugin::new(
-            DailyConfig {
-                api_url: format!("{base}/api/zaobao"),
-                token: "bad".to_string(),
-                cache: Duration::from_secs(60),
-            },
-            crate::http::build_client().expect("构建 HTTP 客户端"),
-        )
-        .with_retry_delays(&[Duration::ZERO, Duration::ZERO]);
-
-        let err = plugin.fetch().await.unwrap_err();
-        assert!(err.contains("code=400"), "应当保留上游错误：{err}");
-        handle.await.expect("mock 服务器任务不应 panic");
-    }
-
-    /// 重试用尽后仍要把上游那句话交给用户 —— 不能变成一句「未知错误」。
-    #[tokio::test]
-    async fn gives_up_after_retries_are_exhausted() {
-        let limited = r#"{"code":429,"message":"请求次数过多，请稍后再试"}"#.to_string();
-        let (base, handle) =
-            scripted_server(move |_| vec![limited.clone(), limited.clone(), limited]).await;
-
-        let plugin = DailyPlugin::new(
-            DailyConfig {
-                api_url: format!("{base}/api/zaobao"),
-                token: "test-token".to_string(),
-                cache: Duration::from_secs(60),
-            },
-            crate::http::build_client().expect("构建 HTTP 客户端"),
-        )
-        .with_retry_delays(&[Duration::ZERO, Duration::ZERO]);
-
-        let err = plugin.fetch().await.unwrap_err();
-        assert!(err.contains("code=429"), "应当把上游文案交出去：{err}");
-        handle.await.expect("mock 服务器任务不应 panic");
-    }
-
     /// 报错文案里**不能**带 token —— 这句话是直接发到群里的。
     ///
     /// 2026-12 线上收到的原话就是
@@ -1096,15 +1076,16 @@ mod tests {
         assert!(err.starts_with("请求失败："), "要保留语义前缀：{err}");
     }
 
-    /// 真实网络冒烟（限流重试版）：连续拉两次必须**都**成功。
+    /// 真实网络冒烟：确认「接口 → JSON 解析 → 图片下载」这条链路真的通，
+    /// 同时验证限流重试 —— 连续拉两次必须**都**成功。
     ///
-    /// 上游的免费 token 是 1 秒级限流（见模块文档），第二次请求必然先吃 429 ——
-    /// 所以这条测试真正盯的是退避重试：没有它，第二次必定失败。
-    /// 这也是唯一能在真实上游上验证「重试确实发生了」的地方。
+    /// 上游的免费 token 是 1 秒级限流（见模块文档），第二次请求必然先吃 429，
+    /// 没有退避重试就必定失败；这是唯一能在真实上游上验证「重试确实发生了」的地方。
     ///
-    /// ```text
-    /// QQBOT_DAILY_TOKEN=xxx cargo test -p qqbot-plugins live -- --ignored --nocapture
-    /// ```
+    /// 默认忽略（需要外网与真实 token）：
+    /// `QQBOT_DAILY_TOKEN=xxx cargo test -p qqbot-plugins live -- --ignored --nocapture`
+    ///
+    /// 图床连不上时（2026-11 实测）拿到的是卡片，这条分支只要求「有内容」。
     #[tokio::test]
     #[ignore = "需要外网与真实 token"]
     async fn live_retry_survives_rate_limiting() {
@@ -1137,36 +1118,6 @@ mod tests {
                     assert!(card.height() > 0);
                 }
                 Err(err) => panic!("第 {attempt} 次拉取失败（重试没生效？）：{err}"),
-            }
-        }
-    }
-
-    /// 真实网络冒烟测试：确认「接口 → JSON 解析 → 图片下载」这条链路真的通。
-    ///
-    /// 默认忽略（需要外网与真实 token）：
-    /// `QQBOT_DAILY_TOKEN=xxx cargo test -p qqbot-plugins live -- --ignored --nocapture`
-    ///
-    /// 图床连不上时（2026-11 实测）拿到的是卡片，`assert!` 只要求「有内容」。
-    #[tokio::test]
-    #[ignore = "需要外网与真实 token"]
-    async fn live_fetch_downloads_an_image() {
-        let token = std::env::var("QQBOT_DAILY_TOKEN").expect("需要 QQBOT_DAILY_TOKEN");
-        let plugin = DailyPlugin::new(
-            DailyConfig {
-                api_url: "https://v2.alapi.cn/api/zaobao?format=json".to_string(),
-                token,
-                cache: Duration::from_secs(60),
-            },
-            crate::http::build_client().expect("构建 HTTP 客户端"),
-        );
-        match plugin.fetch().await.expect("拉取早报失败") {
-            Fetched::Image { bytes, file_name } => {
-                println!("下载成功：{file_name}，{} 字节", bytes.len());
-                assert!(bytes.len() > 1024, "图片太小，多半不是真图");
-            }
-            Fetched::Card(card) => {
-                println!("图床不可达，退成本地卡片：高度 {}", card.height());
-                assert!(!card.title.is_empty());
             }
         }
     }

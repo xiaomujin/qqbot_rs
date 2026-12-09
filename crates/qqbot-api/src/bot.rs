@@ -671,10 +671,7 @@ mod tests {
         assert_eq!(info.union_user_account.as_deref(), Some(""));
         assert!(info.share_url.unwrap().contains("qun.qq.com"));
         assert_eq!(info.welcome_msg.as_deref(), Some("欢迎加入我们的群聊"));
-    }
 
-    #[test]
-    fn bot_info_tolerates_missing_optional_fields() {
         // union_openid / union_user_account 需特殊申请；avatar 也可能缺
         let info: BotInfo = serde_json::from_str(r#"{"id":"1","username":"bot"}"#).unwrap();
         assert_eq!(info.id, "1");
@@ -691,13 +688,9 @@ mod tests {
     fn share_link_request_matches_official_example() {
         let req = ShareLinkRequest { callback_data: Some("custom_data_123".into()) };
         assert_eq!(serde_json::to_value(&req).unwrap(), json!({ "callback_data": "custom_data_123" }));
-    }
 
-    #[test]
-    fn share_link_request_omits_absent_callback_data() {
         // callback_data 是可选字段（最长 32 字符），不传时不应出现该键
-        let req = ShareLinkRequest::default();
-        assert_eq!(serde_json::to_value(&req).unwrap(), json!({}));
+        assert_eq!(serde_json::to_value(ShareLinkRequest::default()).unwrap(), json!({}));
     }
 
     #[test]
@@ -824,10 +817,14 @@ mod tests {
         );
     }
 
+    /// 菜单与面板的更新响应都只有 `version`，同一条用例覆盖两个端点。
     #[test]
-    fn menu_update_response_parses_official_example() {
-        let resp: MenuUpdateResponse = serde_json::from_str(r#"{"version":1}"#).unwrap();
-        assert_eq!(resp.version, 1);
+    fn update_responses_parse_official_example() {
+        let menu: MenuUpdateResponse = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert_eq!(menu.version, 1);
+
+        let panel: PanelUpdateResponse = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert_eq!(panel.version, 1);
     }
 
     // ---------- GET /v2/panels ----------
@@ -877,21 +874,18 @@ mod tests {
     }
 
     #[test]
-    fn panel_list_response_tolerates_missing_optional_fields() {
+    fn panel_list_response_tolerates_missing_fields_and_respects_is_end() {
         let resp: PanelListResponse = serde_json::from_str("{}").unwrap();
         assert!(resp.records.is_empty());
         assert_eq!(resp.next_cursor, "");
         assert!(!resp.is_end);
         assert!(!resp.has_more());
-    }
 
-    #[test]
-    fn panel_list_response_has_more_only_when_cursor_present() {
+        // 游标非空 → 还有下一页；但 is_end 为真时以 is_end 为准。
         let more: PanelListResponse =
             serde_json::from_str(r#"{"next_cursor":"c_2","is_end":false}"#).unwrap();
         assert!(more.has_more());
 
-        // 游标非空但 is_end=true：以 is_end 为准
         let ended: PanelListResponse =
             serde_json::from_str(r#"{"next_cursor":"c_2","is_end":true}"#).unwrap();
         assert!(!ended.has_more());
@@ -903,10 +897,7 @@ mod tests {
         // 查询串由 serde 驱动（reqwest 的 query 特性），这里校验字段名与取值。
         let q = PanelListQuery::new(PanelScope::C2c).with_limit(10);
         assert_eq!(serde_json::to_value(&q).unwrap(), serde_json::json!({"scope": "c2c", "limit": 10}));
-    }
 
-    #[test]
-    fn panel_list_query_omits_absent_cursor() {
         // 不传 cursor / limit 时，序列化结果里不应出现这两个键
         let q = PanelListQuery::new(PanelScope::Dm);
         assert_eq!(serde_json::to_value(&q).unwrap(), serde_json::json!({"scope": "dm"}));
@@ -914,9 +905,10 @@ mod tests {
 
     // ---------- POST /v2/panels ----------
 
+    /// 三种 target 形状：全局 / 指定群 / 指定用户（后者用 c2c scope）。
     #[test]
-    fn panel_create_request_matches_official_global_example() {
-        let req = PanelCreateRequest::global(
+    fn panel_create_requests_cover_every_target_shape() {
+        let global = PanelCreateRequest::global(
             PanelScope::C2c,
             Panel {
                 items: vec![
@@ -937,9 +929,8 @@ mod tests {
                 version: None,
             },
         );
-
         assert_eq!(
-            serde_json::to_value(&req).unwrap(),
+            serde_json::to_value(&global).unwrap(),
             json!({
               "scope": "c2c",
               "target_type": "all",
@@ -952,11 +943,8 @@ mod tests {
               }
             })
         );
-    }
 
-    #[test]
-    fn panel_create_request_matches_official_specific_example() {
-        let req = PanelCreateRequest::for_groups(
+        let groups = PanelCreateRequest::for_groups(
             Panel {
                 items: vec![PanelItem {
                     name: "群签到".into(),
@@ -969,9 +957,8 @@ mod tests {
             },
             vec!["openid_group_001".into(), "openid_group_002".into()],
         );
-
         assert_eq!(
-            serde_json::to_value(&req).unwrap(),
+            serde_json::to_value(&groups).unwrap(),
             json!({
               "scope": "group",
               "target_type": "specific",
@@ -983,16 +970,13 @@ mod tests {
               }
             })
         );
-    }
 
-    #[test]
-    fn panel_create_request_for_users_uses_c2c_scope() {
-        let req = PanelCreateRequest::for_users(
+        let users = PanelCreateRequest::for_users(
             Panel { items: vec![], remark: None, version: None },
             vec!["openid_user_001".into()],
         );
         assert_eq!(
-            serde_json::to_value(&req).unwrap(),
+            serde_json::to_value(&users).unwrap(),
             json!({
               "scope": "c2c",
               "target_type": "specific",
@@ -1045,8 +1029,9 @@ mod tests {
         assert!(resp.updated_at.is_none());
     }
 
+    /// 端点路径与平台限额，都是官方文档里的字面量。
     #[test]
-    fn panel_paths_match_official_urls() {
+    fn paths_and_limits_match_official_docs() {
         assert_eq!(USERS_ME_PATH, "/users/@me");
         assert_eq!(GENERATE_URL_LINK_PATH, "/v2/generate_url_link");
         assert_eq!(MENU_PATH, "/v2/menu");
@@ -1056,6 +1041,11 @@ mod tests {
             panel_target_path("p_x8k2x8k2x8k2"),
             "/v2/panels/p_x8k2x8k2x8k2/target"
         );
+
+        assert_eq!(MAX_PANEL_ITEMS, 20);
+        assert_eq!(MAX_PANELS_PER_BOT, 20);
+        assert_eq!(DEFAULT_PANEL_PAGE_SIZE, 20);
+        assert_eq!(MAX_PANEL_PAGE_SIZE, 50);
     }
 
     // ---------- PUT /v2/panels/{panel_id} ----------
@@ -1086,12 +1076,6 @@ mod tests {
               }
             })
         );
-    }
-
-    #[test]
-    fn panel_update_response_parses_official_example() {
-        let resp: PanelUpdateResponse = serde_json::from_str(r#"{"version":1}"#).unwrap();
-        assert_eq!(resp.version, 1);
     }
 
     // ---------- DELETE /v2/panels/{panel_id} ----------
@@ -1126,12 +1110,10 @@ mod tests {
             serde_json::to_value(&del).unwrap(),
             json!({ "op": "del", "user_openids": ["openid_user_001"] })
         );
-    }
 
-    #[test]
-    fn panel_target_request_new_omits_both_id_lists() {
-        let req = PanelTargetRequest::new(PanelTargetOp::Del);
-        assert_eq!(serde_json::to_value(&req).unwrap(), json!({ "op": "del" }));
+        // 构造器不传 id 列表时，两个键都不出现。
+        let bare = PanelTargetRequest::new(PanelTargetOp::Del);
+        assert_eq!(serde_json::to_value(&bare).unwrap(), json!({ "op": "del" }));
     }
 
     // ---------- 枚举取值 ----------
@@ -1168,13 +1150,5 @@ mod tests {
         assert!(PanelScope::Group.supports_specific_target());
         assert!(!PanelScope::Channel.supports_specific_target());
         assert!(!PanelScope::Dm.supports_specific_target());
-    }
-
-    #[test]
-    fn limits_match_docs() {
-        assert_eq!(MAX_PANEL_ITEMS, 20);
-        assert_eq!(MAX_PANELS_PER_BOT, 20);
-        assert_eq!(DEFAULT_PANEL_PAGE_SIZE, 20);
-        assert_eq!(MAX_PANEL_PAGE_SIZE, 50);
     }
 }

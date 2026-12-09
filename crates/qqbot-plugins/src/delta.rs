@@ -474,9 +474,12 @@ mod tests {
         assert!(err.contains("系统繁忙"), "也要带上游的原文: {err}");
     }
 
+    /// 坏输入要报错、不能 panic：根本不是 JSON，或者 `code=1` 却没有 `data`。
     #[test]
-    fn code_one_without_data_is_an_error() {
-        assert!(parse_overview(r#"{"code":1}"#).is_err());
+    fn broken_input_is_an_error_not_a_panic() {
+        for body in ["不是 JSON", r#"{"code":1}"#] {
+            assert!(parse_overview(body).is_err(), "应当报错：{body}");
+        }
     }
 
     #[test]
@@ -516,11 +519,6 @@ mod tests {
         // 第二次应当命中缓存：同一个实例再取一次不该再打网络。
         let again = plugin.data().await.expect("缓存命中");
         assert_eq!(again.passwords.db.password, data.passwords.db.password);
-    }
-
-    #[test]
-    fn broken_json_is_an_error_not_a_panic() {
-        assert!(parse_overview("不是 JSON").is_err());
     }
 
     /// 分段行在模板数据里的形状（`sections.svg` 靠 `section` 键分支）。

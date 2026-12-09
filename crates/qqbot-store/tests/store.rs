@@ -80,9 +80,9 @@ async fn persists_and_isolates_scopes() {
 /// flush 屏障：`record` 之后立刻 `flush()`，**不 sleep** 就能查到。
 ///
 /// 这是本模块最重要的新契约 —— 在此之前，测试只能轮询或 sleep
-/// 猜写线程什么时候提交。
+/// 猜写线程什么时候提交。消息 id 是主键，重复推送也只能入库一次。
 #[tokio::test]
-async fn flush_barrier_commits_prior_writes() {
+async fn flush_barrier_commits_prior_writes_and_dedups_ids() {
     // 故意用默认的 250ms 间隔：屏障必须能在间隔到期**之前**把行交出来，
     // 否则它只是个换皮的 sleep。
     let store = MessageStore::open(cfg(temp_db())).unwrap();
@@ -94,25 +94,22 @@ async fn flush_barrier_commits_prior_writes() {
     let texts = store.recent_texts(Scope::Group, "G", None, 0).await.unwrap();
     assert_eq!(texts, vec!["屏障之后立刻可见"]);
 
-    // 屏障是幂等的，空队列上再调一次也不该出错。
-    store.flush().await.unwrap();
-    assert_eq!(store.count().await.unwrap(), 1);
-}
-
-#[tokio::test]
-async fn duplicate_message_id_is_stored_once() {
-    let store = MessageStore::open(cfg(temp_db())).unwrap();
-
     for _ in 0..5 {
         store.record(msg("SAME", Scope::Group, "G", "重复推送", 1000));
     }
     store.flush().await.unwrap();
-    assert_eq!(store.count().await.unwrap(), 1, "消息 id 是主键，重复推送只能入库一次");
+    assert_eq!(store.count().await.unwrap(), 2, "消息 id 是主键，重复推送只能入库一次");
+
+    // 屏障是幂等的，空队列上再调一次也不该出错。
+    store.flush().await.unwrap();
+    assert_eq!(store.count().await.unwrap(), 2);
 }
 
+/// 保留期清理的边界：严格早于 cutoff 的删掉，正好等于 cutoff 的留着。
 #[tokio::test]
-async fn purge_removes_only_messages_older_than_cutoff() {
-    let store = MessageStore::open(cfg(temp_db())).unwrap();
+async fn purge_removes_only_rows_strictly_older_than_cutoff() {
+    let path = temp_db();
+    let store = MessageStore::open(cfg(path.clone())).unwrap();
     let now = 1_800_000_000i64;
     let cutoff = now - 365 * DAY_SECS as i64;
 
@@ -128,33 +125,31 @@ async fn purge_removes_only_messages_older_than_cutoff() {
     assert!(texts.contains(&"恰好一年".to_string()), "边界上的消息必须保留: {texts:?}");
     assert!(texts.contains(&"昨天".to_string()));
     assert!(!texts.contains(&"两年前".to_string()));
+
+    // 直接看库里的 id：边界那条必须还在。
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let mut stmt = conn.prepare("SELECT id FROM messages ORDER BY id").unwrap();
+    let left: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(left, vec!["EDGE", "NEW"], "边界上的那条要留着");
 }
 
+/// 进语料的口径：时间窗外的不算，空正文也不算（但消息本身要入库）。
 #[tokio::test]
-async fn recent_texts_respects_time_window() {
+async fn corpus_respects_time_window_and_skips_empty_content() {
     let store = MessageStore::open(cfg(temp_db())).unwrap();
     let now = 1_800_000_000i64;
 
     store.record(msg("A", Scope::Group, "G", "很旧", now - 100 * DAY_SECS as i64));
     store.record(msg("B", Scope::Group, "G", "最近", now - DAY_SECS as i64));
+    store.record(msg("E", Scope::Group, "G", "", now - 2 * DAY_SECS as i64));
     store.flush().await.unwrap();
 
     let texts = store
         .recent_texts(Scope::Group, "G", None, now - 30 * DAY_SECS as i64)
         .await
         .unwrap();
-    assert_eq!(texts, vec!["最近"], "窗口外的消息不应进入语料");
-}
-
-#[tokio::test]
-async fn empty_content_is_excluded_from_corpus() {
-    let store = MessageStore::open(cfg(temp_db())).unwrap();
-    store.record(msg("E", Scope::Group, "G", "", 1000));
-    store.record(msg("T", Scope::Group, "G", "有内容", 1001));
-    store.flush().await.unwrap();
-
-    let texts = store.recent_texts(Scope::Group, "G", None, 0).await.unwrap();
-    assert_eq!(texts, vec!["有内容"], "空正文不参与词云，但消息本身要入库");
+    assert_eq!(texts, vec!["最近"], "窗口外的消息不应进入语料，空正文也不该进");
+    assert_eq!(store.count().await.unwrap(), 3, "空正文的消息本身仍要入库");
 }
 
 #[tokio::test]
@@ -237,20 +232,29 @@ async fn steady_writes_are_flushed_by_time_not_by_batch() {
     assert!(n > 0, "持续写入下必须按时间刷盘，实际 {n} 行（旧实现会一直攒到批次满）");
 }
 
+/// 持久化：重开后数据还在；原始事件 JSON 也仍在库（将来重新提取未声明字段只能靠它）。
 #[tokio::test]
-async fn data_survives_reopen() {
+async fn data_and_raw_json_survive_reopen() {
     let path = temp_db();
     {
         let store = MessageStore::open(cfg(path.clone())).unwrap();
-        store.record(msg("P1", Scope::Group, "G", "重启前", 1000));
+        let mut m = msg("M_RAW", Scope::Group, "G", "带原文", 1000);
+        m.raw = Some(r#"{"id":"M_RAW"}"#.to_string());
+        store.record(m);
         store.flush().await.unwrap();
     }
     // store 已 drop → 读写线程退出、连接关闭
 
-    let store = MessageStore::open(cfg(path)).unwrap();
+    let store = MessageStore::open(cfg(path.clone())).unwrap();
     assert_eq!(store.count().await.unwrap(), 1, "数据必须持久化到磁盘");
     let texts = store.recent_texts(Scope::Group, "G", None, 0).await.unwrap();
-    assert_eq!(texts, vec!["重启前"]);
+    assert_eq!(texts, vec!["带原文"]);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let raw: Option<String> = conn
+        .query_row("SELECT raw FROM messages WHERE id = 'M_RAW'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(raw.as_deref(), Some(r#"{"id":"M_RAW"}"#));
 }
 
 #[tokio::test]
@@ -279,24 +283,6 @@ async fn sweeper_task_runs_and_purges_expired_rows() {
     assert_eq!(store.count().await.unwrap(), 1, "超过保留期的消息应被定时任务删除");
     let texts = store.recent_texts(Scope::Group, "G", None, 0).await.unwrap();
     assert_eq!(texts, vec!["刚刚"]);
-}
-
-/// 原始事件 JSON 仍然入库（将来要重新提取未声明的字段只能靠它）。
-#[tokio::test]
-async fn raw_event_json_is_still_stored() {
-    let path = temp_db();
-    let store = MessageStore::open(cfg(path.clone())).unwrap();
-
-    let mut m = msg("M_RAW", Scope::Group, "G1", "带原文", 1000);
-    m.raw = Some(r#"{"id":"M_RAW"}"#.to_string());
-    store.record(m);
-    store.flush().await.unwrap();
-
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    let raw: Option<String> = conn
-        .query_row("SELECT raw FROM messages WHERE id = 'M_RAW'", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(raw.as_deref(), Some(r#"{"id":"M_RAW"}"#));
 }
 
 /// 回归：写线程丢批时 `flush()` 必须返回 `Err`，不能回一句 `Ok(())`。
@@ -329,26 +315,6 @@ async fn flush_reports_a_failed_batch_instead_of_claiming_success() {
     assert_eq!(stats.failed_rows, 1, "失败的行数要单独计数: {stats:?}");
     assert_eq!(stats.written, 0, "{stats:?}");
     assert_eq!(stats.dropped, 0, "SQL 失败不是「未入队」: {stats:?}");
-}
-
-/// 保留期清理的边界：严格早于 cutoff 的删掉，正好等于 cutoff 的留着。
-#[tokio::test]
-async fn purge_keeps_the_boundary_row() {
-    let path = temp_db();
-    let store = MessageStore::open(cfg(path.clone())).unwrap();
-    let now = 1_800_000_000i64;
-    let cutoff = now - 365 * DAY_SECS as i64;
-
-    store.record(msg("A_OLD", Scope::Group, "G", "过期", cutoff - 1));
-    store.record(msg("A_EDGE", Scope::Group, "G", "边界", cutoff));
-    store.flush().await.unwrap();
-
-    assert_eq!(store.purge_before(cutoff).await.unwrap(), 1, "只有严格早于 cutoff 的消息被删");
-
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    let mut stmt = conn.prepare("SELECT id FROM messages ORDER BY id").unwrap();
-    let left: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
-    assert_eq!(left, vec!["A_EDGE"], "边界上的那条要留着");
 }
 
 /// 「我的词云」靠发送者过滤：同一会话里只取某个人说的话。

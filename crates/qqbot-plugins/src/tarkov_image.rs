@@ -184,16 +184,12 @@ mod tests {
         }
     }
 
+    /// 不该发图的输入：只有图名（cq-bot 是子串匹配，「海关」两个字单独出现也会
+    /// 发图，那在群里太吵）、只有前缀、猜的名字、少一个字、空串 —— 都放行给别的插件。
     #[test]
-    fn bare_map_name_does_not_trigger() {
-        // cq-bot 是子串匹配，「海关」两个字单独出现也会发图；
-        // 那在群里太吵，这里要求「地图」真的出现。
+    fn rejects_non_commands() {
         assert_eq!(resolve("海关"), None);
         assert_eq!(resolve("今天海关真难打"), None);
-    }
-
-    #[test]
-    fn lookalikes_are_rejected() {
         assert_eq!(resolve("地图"), None, "只有前缀不该发图");
         assert_eq!(resolve("地图 不存在的地方"), None);
         assert_eq!(resolve("任务流程图 "), Some("TaskProcess.jpg"), "首尾空白要忽略");

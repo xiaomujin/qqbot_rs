@@ -700,6 +700,8 @@ mod tests {
     #[test]
     fn parses_every_price_field_and_the_best_trader() {
         let traders = parse_trader_names(TRADERS, &pack());
+        // 没有中文名的商人退回 slug（t2 不在语言包里）。
+        assert_eq!(traders.get("t2").map(String::as_str), Some("peacekeeper"));
         let items = parse_items(ITEMS, &pack(), &traders).unwrap();
         assert_eq!(items.len(), 2, "没有 slug 的条目没法被检索到: {items:?}");
         let m4 = &items[0];
@@ -727,12 +729,6 @@ mod tests {
         assert_eq!(slick.value_per_slot(), None, "没有价就没有每格价值");
         // 没有语言包时中文名缺失，显示退回 slug。
         assert_eq!(slick.display_name(), "slick-body-armor");
-    }
-
-    #[test]
-    fn trader_name_falls_back_to_the_slug() {
-        let traders = parse_trader_names(TRADERS, &ItemLangPack::new());
-        assert_eq!(traders.get("t1").map(String::as_str), Some("prapor"));
     }
 
     #[test]

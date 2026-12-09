@@ -561,54 +561,54 @@ mod tests {
         }
     }
 
-    fn state_group() -> SessionState {
-        SessionState::new(true, Instant::now())
-    }
-
+    /// 官方窗口规则：群聊 5 分钟 / 5 次，单聊 60 分钟 / 4 次，且都能恰好用满。
     #[test]
-    fn group_window_allows_five_replies_then_blocks() {
-        let mut s = state_group();
-        let now = Instant::now();
-        s.observe("M1", now);
-        for expected in 1..=5u32 {
-            assert_eq!(s.allocate_passive("M1", now), Some(expected));
+    fn passive_window_rules_match_official_docs() {
+        // 常量本身就是协议事实，先钉死，避免下面用常量推常量变成恒真。
+        assert_eq!(WindowRules::C2C.ttl, Duration::from_secs(3600));
+        assert_eq!(WindowRules::C2C.max_replies, 4);
+        assert_eq!(WindowRules::GROUP.ttl, Duration::from_secs(300));
+        assert_eq!(WindowRules::GROUP.max_replies, 5);
+
+        // (是否群聊, 可用次数, 窗口长度秒)
+        for (is_group, max_replies, ttl_secs) in [(true, 5u8, 300), (false, 4, 3600)] {
+            let now = Instant::now();
+            let mut s = SessionState::new(is_group, now);
+            s.observe("M1", now);
+            for expected in 1..=max_replies {
+                assert_eq!(
+                    s.allocate_passive("M1", now),
+                    Some(u32::from(expected)),
+                    "第 {expected} 次应当放行且 msg_seq 递增"
+                );
+            }
+            assert_eq!(s.allocate_passive("M1", now), None, "用满 {max_replies} 次后应被拒绝");
+
+            // 窗口从**收到消息**时开始计时，不是从回复时开始。
+            let mut fresh = SessionState::new(is_group, now);
+            fresh.observe("M1", now);
+            assert_eq!(
+                fresh.allocate_passive("M1", now + Duration::from_secs(ttl_secs + 1)),
+                None,
+                "超过 {ttl_secs} 秒的窗口不该再放行"
+            );
         }
-        assert_eq!(s.allocate_passive("M1", now), None, "第 6 次应被拒绝");
-    }
 
-    #[test]
-    fn c2c_window_allows_four_replies() {
+        // 同一个 5 分钟节点上，群聊已过期而单聊仍有效 —— 两个窗口长度确实不同。
         let now = Instant::now();
-        let mut s = SessionState::new(false, now);
-        s.observe("M1", now);
-        for expected in 1..=4u32 {
-            assert_eq!(s.allocate_passive("M1", now), Some(expected));
-        }
-        assert_eq!(s.allocate_passive("M1", now), None);
-    }
-
-    #[test]
-    fn group_window_expires_after_five_minutes() {
-        let mut s = state_group();
-        let now = Instant::now();
-        s.observe("M1", now);
-        let later = now + Duration::from_secs(5 * 60 + 1);
-        assert_eq!(s.allocate_passive("M1", later), None, "群聊窗口 5 分钟");
-    }
-
-    #[test]
-    fn c2c_window_still_valid_after_five_minutes() {
-        let now = Instant::now();
-        let mut s = SessionState::new(false, now);
-        s.observe("M1", now);
-        let later = now + Duration::from_secs(5 * 60 + 1);
-        assert!(s.allocate_passive("M1", later).is_some(), "单聊窗口 60 分钟");
+        let at_five_minutes = now + Duration::from_secs(5 * 60 + 1);
+        let mut group = SessionState::new(true, now);
+        group.observe("M1", now);
+        assert_eq!(group.allocate_passive("M1", at_five_minutes), None, "群聊窗口 5 分钟");
+        let mut c2c = SessionState::new(false, now);
+        c2c.observe("M1", now);
+        assert!(c2c.allocate_passive("M1", at_five_minutes).is_some(), "单聊窗口 60 分钟");
     }
 
     #[test]
     fn different_msg_id_resets_window() {
-        let mut s = state_group();
         let now = Instant::now();
+        let mut s = SessionState::new(true, now);
         s.observe("M1", now);
         s.allocate_passive("M1", now);
         s.observe("M2", now);
@@ -617,20 +617,27 @@ mod tests {
         assert!(s.allocate_passive("M2", now).is_some());
     }
 
+    /// 主动配额：每分钟与每日上限都按配置生效，且窗口起点由调用方的 `now` 决定。
     #[test]
-    fn msg_seq_is_monotonic() {
-        let mut s = state_group();
+    fn quota_rules_limit_per_minute_and_per_day() {
         let now = Instant::now();
-        s.observe("M1", now);
-        let a = s.allocate_passive("M1", now).unwrap();
-        let b = s.allocate_passive("M1", now).unwrap();
-        assert!(b > a);
-    }
 
-    /// 复现真实调用顺序：先取 now，再构造状态。窗口起点必须由 now 决定。
-    #[test]
-    fn quota_window_is_not_reset_by_a_stale_timestamp() {
-        let now = Instant::now();
+        let mut q = Quota::new(QuotaRules { per_minute: 3, per_day: 1000 }, now);
+        assert!(q.try_consume(now));
+        assert!(q.try_consume(now));
+        assert!(q.try_consume(now));
+        assert!(!q.try_consume(now), "超过 3/min 应被拒绝");
+        // 一分钟后恢复
+        assert!(q.try_consume(now + Duration::from_secs(61)));
+
+        let mut q = Quota::new(QuotaRules { per_minute: 1000, per_day: 2 }, now);
+        assert!(q.try_consume(now));
+        assert!(q.try_consume(now + Duration::from_secs(61)));
+        assert!(!q.try_consume(now + Duration::from_secs(122)), "每日 2 条用满即拒绝");
+        assert_eq!(q.remaining_today(), 0);
+
+        // 回归：窗口起点必须由调用方的 `now` 决定。若在 `Quota::new` 里取
+        // `Instant::now()`，起点会晚于 `now`，第 4 次先触发滚动清零 —— 每窗口多放行一条。
         let mut q = Quota::new(QuotaRules { per_minute: 3, per_day: 1000 }, now);
         assert!(q.try_consume(now), "第 1 次");
         assert!(q.try_consume(now + Duration::from_millis(1)), "第 2 次");
@@ -642,37 +649,10 @@ mod tests {
     }
 
     #[test]
-    fn active_quota_limits_per_minute() {
-        let now = Instant::now();
-        let mut q = Quota::new(QuotaRules { per_minute: 3, per_day: 1000 }, now);
-        assert!(q.try_consume(now));
-        assert!(q.try_consume(now));
-        assert!(q.try_consume(now));
-        assert!(!q.try_consume(now), "超过 3/min 应被拒绝");
-        // 一分钟后恢复
-        assert!(q.try_consume(now + Duration::from_secs(61)));
-    }
+    fn idle_sessions_are_evicted_but_ttl_covers_the_longest_window() {
+        // 单聊被动窗口是 60 分钟；TTL 必须明显大于它，否则会误删仍在使用的窗口。
+        assert!(SESSION_IDLE_TTL >= WindowRules::C2C.ttl * 2);
 
-    #[test]
-    fn active_quota_limits_per_day() {
-        let now = Instant::now();
-        let mut q = Quota::new(QuotaRules { per_minute: 1000, per_day: 2 }, now);
-        assert!(q.try_consume(now));
-        assert!(q.try_consume(now + Duration::from_secs(61)));
-        assert!(!q.try_consume(now + Duration::from_secs(122)));
-        assert_eq!(q.remaining_today(), 0);
-    }
-
-    #[test]
-    fn window_rules_match_official_docs() {
-        assert_eq!(WindowRules::C2C.ttl, Duration::from_secs(3600));
-        assert_eq!(WindowRules::C2C.max_replies, 4);
-        assert_eq!(WindowRules::GROUP.ttl, Duration::from_secs(300));
-        assert_eq!(WindowRules::GROUP.max_replies, 5);
-    }
-
-    #[test]
-    fn idle_sessions_are_evicted() {
         let mut states: HashMap<String, SessionState> = HashMap::new();
         let now = Instant::now();
         states.insert("group:A".into(), SessionState::new(true, now));
@@ -687,12 +667,6 @@ mod tests {
 
         assert!(states.contains_key("group:B"), "活跃会话不应被回收");
         assert!(!states.contains_key("group:A"), "空闲超过 TTL 的会话应被回收");
-    }
-
-    #[test]
-    fn idle_ttl_exceeds_longest_passive_window() {
-        // 单聊被动窗口是 60 分钟；TTL 必须明显大于它，否则会误删仍在使用的窗口。
-        assert!(SESSION_IDLE_TTL >= WindowRules::C2C.ttl * 2);
     }
 
     /// 回归：这个测试以前是**恒真**的 —— 断言两边是同一个表达式，永远不会失败，
@@ -736,13 +710,31 @@ mod tests {
         assert_eq!(calls[1].msg_seq, Some(2), "同一 msg_id 下 msg_seq 必须递增");
     }
 
-    /// 服务端判被动过期（40034005）→ 改用主动消息**重试一次**。
-    /// 第二次必须**不带** `msg_id`：带着过期的凭证重发只会再被拒一次。
+    /// 发送策略：只有「服务端判被动过期」（40034005）才重试一次，且重试要改成
+    /// 不带凭证的主动消息；配额不足时一次请求都不发；其它失败原样返回、不重试。
     #[tokio::test]
-    async fn server_expired_passive_window_retries_once_as_active() {
+    async fn send_policy_retries_only_after_server_rejects_the_passive_window() {
+        // 非「被动过期」的失败 → 不重试，错误原样返回。
+        let api = ScriptedApi::new(vec![Err(ApiError::RateLimited)]);
+        let mut states = state_with_window("group:G1");
+        let err = handle_send(
+            &api,
+            &mut states,
+            "group:G1",
+            SendRequest::text(Target::group("G1"), "hi").replying_to("M1"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, CoreError::Api(ApiError::RateLimited)),
+            "错误应原样返回，实际 {err:?}"
+        );
+        assert_eq!(api.call_count(), 1, "只有被动过期才重试，其它失败不重试");
+
+        // 被动过期 → 改用主动消息重试一次；第二次必须**不带** `msg_id`：
+        // 带着过期的凭证重发只会再被拒一次。
         let api = ScriptedApi::new(vec![Err(passive_expired()), Ok(SendResult::default())]);
         let mut states = state_with_window("group:G1");
-
         let result = handle_send(
             &api,
             &mut states,
@@ -750,7 +742,6 @@ mod tests {
             SendRequest::text(Target::group("G1"), "hi").replying_to("M1"),
         )
         .await;
-
         assert!(result.is_ok(), "重试成功时整体应返回 Ok");
         let calls = api.calls();
         assert_eq!(calls.len(), 2, "过期后应恰好重试一次");
@@ -758,11 +749,8 @@ mod tests {
         assert!(calls[0].msg_seq.is_some());
         assert!(calls[1].msg_id.is_none(), "重试必须改用主动消息，不能带 msg_id");
         assert!(calls[1].msg_seq.is_none(), "主动消息没有 msg_seq");
-    }
 
-    /// 主动配额耗尽 → 拒绝，且**一次请求都不该发出去**。
-    #[tokio::test]
-    async fn active_quota_exhausted_rejects_without_sending() {
+        // 主动配额耗尽 → 拒绝，且一次请求都不该发出去。
         let api = ScriptedApi::new(vec![]);
         let now = Instant::now();
         let mut state = SessionState::new(true, now);
@@ -781,30 +769,8 @@ mod tests {
         )
         .await
         .unwrap_err();
-
         assert!(matches!(err, CoreError::QuotaExceeded), "应是配额错误，实际 {err:?}");
         assert_eq!(api.call_count(), 0, "配额不足时一次请求都不该发出");
     }
-
-    /// 非「被动过期」的失败 → **不重试**，错误原样返回。
-    #[tokio::test]
-    async fn non_passive_failure_is_not_retried() {
-        let api = ScriptedApi::new(vec![Err(ApiError::RateLimited)]);
-        let mut states = state_with_window("group:G1");
-
-        let err = handle_send(
-            &api,
-            &mut states,
-            "group:G1",
-            SendRequest::text(Target::group("G1"), "hi").replying_to("M1"),
-        )
-        .await
-        .unwrap_err();
-
-        assert!(
-            matches!(err, CoreError::Api(ApiError::RateLimited)),
-            "错误应原样返回，实际 {err:?}"
-        );
-        assert_eq!(api.call_count(), 1, "只有被动过期才重试，其它失败不重试");
-    }
 }
+

@@ -459,59 +459,58 @@ mod tests {
         BossEntry { mob: mob.into(), spawn_chance: chance }
     }
 
+    /// `format_boss_chance` 的版式：保持调用方给的顺序、同图同 BOSS 取平均、
+    /// 没 BOSS / 没名字的条目不出现，末尾是北京时间戳。
     #[test]
-    fn averages_multiple_spawn_points_of_one_boss() {
+    fn boss_chance_text_lays_out_maps() {
         // 同一张图上同一个 BOSS 的两个刷新点，取平均。
-        let maps = vec![MapEntry {
-            normalized_name: "customs".into(),
-            bosses: vec![entry("bossReshala", 0.4), entry("bossReshala", 0.6)],
-        }];
-        let text = format_boss_chance(&maps, 0);
-        assert!(text.contains("customs\n"), "地图名独占一行: {text}");
-        assert!(text.contains("    bossReshala: 50%"), "(0.4+0.6)/2 = 50%: {text}");
-    }
+        let averaged = format_boss_chance(
+            &[MapEntry {
+                normalized_name: "customs".into(),
+                bosses: vec![entry("bossReshala", 0.4), entry("bossReshala", 0.6)],
+            }],
+            0,
+        );
+        assert!(averaged.contains("customs\n"), "地图名独占一行: {averaged}");
+        assert!(averaged.contains("    bossReshala: 50%"), "(0.4+0.6)/2 = 50%: {averaged}");
 
-    #[test]
-    fn preserves_the_given_map_order() {
         // 源项目用 HashMap，顺序随机；这里至少要保持调用方给的顺序，
         // 这样 `parse_maps` 的排序才是唯一的不确定来源。
-        let maps = vec![
-            MapEntry {
-                normalized_name: "a".into(),
-                bosses: vec![entry("二", 0.1), entry("一", 0.2)],
-            },
-            MapEntry { normalized_name: "b".into(), bosses: vec![entry("三", 0.3)] },
-        ];
-        let text = format_boss_chance(&maps, 0);
-        let a = text.find("二").unwrap();
-        let b = text.find("一").unwrap();
-        let c = text.find("三").unwrap();
-        assert!(a < b && b < c, "应当保持给定顺序: {text}");
-    }
-
-    #[test]
-    fn skips_maps_without_bosses_and_ends_with_the_timestamp() {
-        let maps = vec![
-            MapEntry { normalized_name: "empty".into(), bosses: vec![] },
-            MapEntry { normalized_name: "woods".into(), bosses: vec![entry("bossKilla", 1.0)] },
-        ];
-        let text = format_boss_chance(&maps, 0);
-        assert!(!text.contains("empty"), "没有 BOSS 的地图不该出现: {text}");
-        assert!(text.contains("    bossKilla: 100%"), "1.0 是比例不是百分数: {text}");
-        assert!(
-            text.ends_with("1970-01-01 08:00:00"),
-            "末尾应当是北京时间戳: {text}"
+        let ordered = format_boss_chance(
+            &[
+                MapEntry {
+                    normalized_name: "a".into(),
+                    bosses: vec![entry("二", 0.1), entry("一", 0.2)],
+                },
+                MapEntry { normalized_name: "b".into(), bosses: vec![entry("三", 0.3)] },
+            ],
+            0,
         );
-    }
+        let (first, second, third) =
+            (ordered.find("二").unwrap(), ordered.find("一").unwrap(), ordered.find("三").unwrap());
+        assert!(first < second && second < third, "应当保持给定顺序: {ordered}");
 
-    #[test]
-    fn entries_without_a_boss_name_are_ignored() {
-        let maps = vec![MapEntry {
-            normalized_name: "map".into(),
-            bosses: vec![BossEntry { mob: String::new(), spawn_chance: 0.5 }],
-        }];
-        let text = format_boss_chance(&maps, 0);
-        assert!(!text.contains("map\n"), "没有名字的条目不该产生标题: {text}");
+        // 没有 BOSS 的图不该出现；1.0 是比例不是百分数；末尾是时间戳。
+        let sparse = format_boss_chance(
+            &[
+                MapEntry { normalized_name: "empty".into(), bosses: vec![] },
+                MapEntry { normalized_name: "woods".into(), bosses: vec![entry("bossKilla", 1.0)] },
+            ],
+            0,
+        );
+        assert!(!sparse.contains("empty"), "没有 BOSS 的地图不该出现: {sparse}");
+        assert!(sparse.contains("    bossKilla: 100%"), "1.0 是比例不是百分数: {sparse}");
+        assert!(sparse.ends_with("1970-01-01 08:00:00"), "末尾应当是北京时间戳: {sparse}");
+
+        // 没有名字的条目不该产生标题。
+        let unnamed = format_boss_chance(
+            &[MapEntry {
+                normalized_name: "map".into(),
+                bosses: vec![BossEntry { mob: String::new(), spawn_chance: 0.5 }],
+            }],
+            0,
+        );
+        assert!(!unnamed.contains("map\n"), "没有名字的条目不该产生标题: {unnamed}");
     }
 
     #[test]
@@ -574,8 +573,9 @@ mod tests {
         ServiceStatus { name: name.into(), status }
     }
 
+    /// 指令识别是**整句相等**：别名算，多一个字 / 少一个空格都不算。
     #[test]
-    fn recognizes_all_six_server_forms() {
+    fn query_recognition_is_exact() {
         for text in [
             "服务器",
             "服务器状态",
@@ -587,10 +587,6 @@ mod tests {
         ] {
             assert!(is_server_query(text), "应当识别：{text}");
         }
-    }
-
-    #[test]
-    fn server_query_rejects_lookalikes() {
         for text in [
             "服务器状态怎么样",
             "看看服务器",
@@ -600,6 +596,13 @@ mod tests {
             "",
         ] {
             assert!(!is_server_query(text), "不该识别：{text}");
+        }
+
+        for text in ["boss刷", "boss概率", "BOSS刷新率", "Boss概览", "  boss刷  "] {
+            assert!(is_boss_query(text), "应当识别：{text}");
+        }
+        for text in ["boss", "刷boss", "塔科夫boss", "塔科夫时间", ""] {
+            assert!(!is_boss_query(text), "不该识别：{text}");
         }
     }
 
@@ -624,15 +627,5 @@ mod tests {
         assert!(text.contains("Something New：⚪未知"), "{text}");
         assert!(text.contains("总体状态：⚪未知"), "{text}");
         assert!(!text.contains("信息："), "没有 message 就不该出现这一行: {text}");
-    }
-
-    #[test]
-    fn recognizes_boss_queries_case_insensitively() {
-        for text in ["boss刷", "boss概率", "BOSS刷新率", "Boss概览", "  boss刷  "] {
-            assert!(is_boss_query(text), "应当识别：{text}");
-        }
-        for text in ["boss", "刷boss", "塔科夫boss", "塔科夫时间", ""] {
-            assert!(!is_boss_query(text), "不该识别：{text}");
-        }
     }
 }

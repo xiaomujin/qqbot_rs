@@ -390,8 +390,12 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
+    /// 责任链遇到 `Consumed` 立刻停下：消息路由与互动事件两条链路规则相同。
     #[tokio::test]
-    async fn router_chain_stops_on_consumed() {
+    async fn chains_stop_on_consumed() {
+        use crate::plugin::InteractionCtx;
+        use qqbot_api::Target;
+
         let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
         let a = order.clone();
         let b = order.clone();
@@ -416,28 +420,8 @@ mod tests {
         d.handle(event("C2C_MESSAGE_CREATE", r#"{"id":"M9","author":{"user_openid":"U"},"content":"hi"}"#)).await;
 
         assert_eq!(*order.lock().unwrap(), vec!["first"]);
-    }
 
-    #[tokio::test]
-    async fn plugin_panic_is_isolated() {
-        let mut router = Router::new();
-        router.on_any(Matcher::Any, FnHandler::new("boom", |_ctx| {
-            Box::pin(async {
-                panic!("插件内部 panic");
-            })
-        }));
-
-        let d = Dispatcher::new(router, services(), DispatchConfig::default());
-        // 不应把测试进程带崩
-        d.handle(event("C2C_MESSAGE_CREATE", r#"{"id":"M7","author":{"user_openid":"U"},"content":"x"}"#)).await;
-    }
-
-    /// 互动事件按注册顺序走 `on_interaction`，遇到 Consumed 立刻停下。
-    #[tokio::test]
-    async fn interaction_chain_stops_on_consumed() {
-        use crate::plugin::InteractionCtx;
-        use qqbot_api::Target;
-
+        // 互动事件按注册顺序走 `on_interaction`，同样遇到 Consumed 就停下。
         struct Probe {
             name: &'static str,
             seen: Arc<std::sync::Mutex<Vec<&'static str>>>,
@@ -479,6 +463,20 @@ mod tests {
         };
         assert_eq!(router.dispatch_interaction(&ctx).await, Handled::Consumed);
         assert_eq!(*seen.lock().unwrap(), vec!["first"]);
+    }
+
+    #[tokio::test]
+    async fn plugin_panic_is_isolated() {
+        let mut router = Router::new();
+        router.on_any(Matcher::Any, FnHandler::new("boom", |_ctx| {
+            Box::pin(async {
+                panic!("插件内部 panic");
+            })
+        }));
+
+        let d = Dispatcher::new(router, services(), DispatchConfig::default());
+        // 不应把测试进程带崩
+        d.handle(event("C2C_MESSAGE_CREATE", r#"{"id":"M7","author":{"user_openid":"U"},"content":"x"}"#)).await;
     }
 
     #[tokio::test]

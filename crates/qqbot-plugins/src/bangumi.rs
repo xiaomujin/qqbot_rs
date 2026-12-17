@@ -152,7 +152,9 @@ impl Handler for BangumiPlugin {
         if let Err(err) = ctx.reply.card(&card).await {
             tracing::warn!(error = %err, hint = err.hint().unwrap_or("-"), "番剧卡片发送失败");
             // 渲染失败也要回话：静默失败会让用户以为机器人没收到命令。
-            let _ = ctx.reply.text(format!("卡片生成失败：{err}")).await;
+            if !matches!(err, qqbot_core::CoreError::DeliveryUnknown) {
+                let _ = ctx.reply.text("卡片发送失败，请稍后再试").await;
+            }
         }
         Handled::Consumed
     }

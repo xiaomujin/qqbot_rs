@@ -341,7 +341,9 @@ impl DeltaPlugin {
         }
         if let Err(err) = ctx.reply.card(&card).await {
             tracing::warn!(error = %err, hint = err.hint().unwrap_or("-"), "三角洲卡片发送失败");
-            let _ = ctx.reply.text(format!("卡片生成失败：{err}")).await;
+            if !matches!(err, qqbot_core::CoreError::DeliveryUnknown) {
+                let _ = ctx.reply.text("卡片发送失败，请稍后再试").await;
+            }
         }
     }
 

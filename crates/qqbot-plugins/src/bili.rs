@@ -8,13 +8,13 @@
 //! 从 cq-bot 的 `BLPlugin` 迁移。源项目同时处理动态 / 专栏，但那两个靠
 //! Chromium 截图，归 C2（需要先写 resvg 模板）；这里只做视频卡片。
 
-use std::collections::HashMap;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use qqbot_core::{Ctx, Handled, Handler};
+use qqbot_core::{CoreError, Ctx, Handled, Handler};
 use qqbot_store::ResourceStore;
 use serde::Deserialize;
 
@@ -24,8 +24,8 @@ use crate::timewin::{format_datetime, SHANGHAI_OFFSET};
 ///
 /// 群里同一条链接经常被几个人先后转发，不去重就是刷屏。
 const DEDUP_TTL: Duration = Duration::from_secs(300);
-/// 最多记住多少个会话，防止 `HashMap` 只增不减。
-const DEDUP_MAX_TARGETS: usize = 2048;
+/// 在途和已发的卡片共用一个上限，满时只淘汰已完成的最老记录。
+const DEDUP_MAX_CARDS: usize = 2048;
 
 /// B 站插件配置。
 // 不派生 Debug：里面的 ResourceStore 没有有意义的 Debug 表示。
@@ -310,6 +310,77 @@ fn format_minute(ts: i64, offset: i64) -> String {
     text
 }
 
+type CardKey = Arc<(String, String)>;
+
+/// 插件实例内的卡片去重。占位与判重在同一次加锁内完成，网络请求不持锁。
+#[derive(Default)]
+struct CardHistory {
+    keys: HashSet<CardKey>,
+    /// 只有已提交的卡片参与按完成时间淘汰，获取稿件时不能提前耗掉五分钟窗口。
+    sent: VecDeque<(Instant, CardKey)>,
+}
+
+impl CardHistory {
+    fn evict_oldest(&mut self) {
+        if let Some((_, key)) = self.sent.pop_front() {
+            self.keys.remove(&key);
+        }
+    }
+
+    fn reserve(&mut self, key: &CardKey, now: Instant) -> bool {
+        while self.sent.front().is_some_and(|(at, _)| now.duration_since(*at) >= DEDUP_TTL) {
+            self.evict_oldest();
+        }
+        if self.keys.contains(key) {
+            return false;
+        }
+        if self.keys.len() >= DEDUP_MAX_CARDS {
+            if self.sent.is_empty() {
+                tracing::warn!("B 站卡片在途数已满，跳过本次展开");
+                return false;
+            }
+            self.evict_oldest();
+        }
+        self.keys.insert(Arc::clone(key))
+    }
+}
+
+/// 取稿失败或被取消时释放占位；一旦开始发送，只有明确失败才允许立刻重试。
+struct CardClaim<'a> {
+    history: &'a Mutex<CardHistory>,
+    key: CardKey,
+    submitted: bool,
+}
+
+impl<'a> CardClaim<'a> {
+    fn acquire(history: &'a Mutex<CardHistory>, target: String, bvid: &str) -> Option<Self> {
+        let key = Arc::new((target, bvid.to_string()));
+        if !history.lock().ok()?.reserve(&key, Instant::now()) {
+            return None;
+        }
+        Some(Self { history, key, submitted: false })
+    }
+
+    async fn send<T>(mut self, send: impl Future<Output = Result<T, CoreError>>) -> Result<T, CoreError> {
+        // 发送中途任务被取消时，平台也可能已经接收。与 DeliveryUnknown 同样保留占位。
+        self.submitted = true;
+        let result = send.await;
+        self.submitted = matches!(result, Ok(_) | Err(CoreError::DeliveryUnknown));
+        result
+    }
+}
+
+impl Drop for CardClaim<'_> {
+    fn drop(&mut self) {
+        let Ok(mut history) = self.history.lock() else { return };
+        if self.submitted {
+            history.sent.push_back((Instant::now(), Arc::clone(&self.key)));
+        } else {
+            history.keys.remove(&self.key);
+        }
+    }
+}
+
 /// B 站插件：链接展开 + 订阅管理。
 ///
 /// `Clone` 是必需的：同一个实例要挂到监听器与两条命令路由上。
@@ -317,31 +388,12 @@ fn format_minute(ts: i64, offset: i64) -> String {
 pub struct BiliPlugin {
     config: BiliConfig,
     http: reqwest::Client,
-    /// 会话 → (上一次的 BV 号, 时间)。
-    seen: Arc<Mutex<HashMap<String, (String, Instant)>>>,
+    seen: Arc<Mutex<CardHistory>>,
 }
 
 impl BiliPlugin {
     pub fn new(config: BiliConfig, http: reqwest::Client) -> Self {
-        Self { config, http, seen: Arc::new(Mutex::new(HashMap::new())) }
-    }
-
-    /// 该会话最近是否已经发过这个稿件。
-    fn is_duplicate(&self, target: &str, bvid: &str) -> bool {
-        let Ok(mut seen) = self.seen.lock() else { return false };
-        let now = Instant::now();
-        if let Some((last, at)) = seen.get(target)
-            && last == bvid
-            && now.duration_since(*at) < DEDUP_TTL
-        {
-            return true;
-        }
-        seen.retain(|_, (_, at)| now.duration_since(*at) < DEDUP_TTL);
-        if seen.len() > DEDUP_MAX_TARGETS {
-            seen.clear();
-        }
-        seen.insert(target.to_string(), (bvid.to_string(), now));
-        false
+        Self { config, http, seen: Arc::new(Mutex::new(CardHistory::default())) }
     }
 
     /// `哔哩订阅 <uid>`。
@@ -537,10 +589,10 @@ impl Handler for BiliPlugin {
             return Handled::Next;
         };
 
-        if self.is_duplicate(&ctx.target.key(), &bvid) {
-            tracing::debug!(bvid, "同一会话刚刚发过这张卡片，跳过");
+        let Some(claim) = CardClaim::acquire(&self.seen, ctx.target.key(), &bvid) else {
+            tracing::debug!(bvid, "跳过重复或超出容量的 B 站卡片");
             return Handled::Consumed;
-        }
+        };
 
         let video = match self.fetch_video(&bvid).await {
             Ok(video) => video,
@@ -554,7 +606,7 @@ impl Handler for BiliPlugin {
         // 影响标题/数据/链接（`force_verify_image_resource` 默认 false），
         // 所以这里**不做**兜底重发 —— 与其它 markdown 插件一致。
         let md = format_card(&video);
-        if let Err(err) = ctx.reply.markdown(md).await {
+        if let Err(err) = claim.send(ctx.reply.markdown(md)).await {
             tracing::warn!(error = %err, hint = err.hint().unwrap_or("-"), "B 站卡片发送失败");
         }
         Handled::Consumed
@@ -568,6 +620,50 @@ impl Handler for BiliPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dedup_handles_interleaved_links_and_does_not_cross_groups() {
+        let seen = Mutex::new(CardHistory::default());
+        let claim = |group: &str, video: &str| CardClaim::acquire(&seen, group.to_string(), video);
+        let first = claim("G1", "A").unwrap();
+        assert!(claim("G1", "A").is_none(), "并发触发不能重复取稿");
+        first.send(async { Ok(()) }).await.unwrap();
+        claim("G1", "B").unwrap().send(async { Ok(()) }).await.unwrap();
+        assert!(claim("G1", "A").is_none());
+        assert!(claim("G1", "A").is_none(), "重复触发不能清掉原来的占位");
+        assert!(claim("G2", "A").is_some());
+        seen.lock().unwrap().sent.front_mut().unwrap().0 = Instant::now() - DEDUP_TTL;
+        assert!(claim("G1", "A").is_some());
+        assert!(claim("G1", "B").is_none());
+    }
+
+    #[tokio::test]
+    async fn dedup_allows_retry_only_after_definite_failure() {
+        let seen = Mutex::new(CardHistory::default());
+        let claim = || CardClaim::acquire(&seen, "G".into(), "A");
+        drop(claim().unwrap()); // 取稿失败，在发起发送之前退出。
+        let failed = claim().unwrap().send(async { Err::<(), _>(CoreError::QuotaExceeded) }).await;
+        assert!(failed.is_err());
+        let unknown = claim().unwrap().send(async { Err::<(), _>(CoreError::DeliveryUnknown) }).await;
+        assert!(unknown.is_err());
+        assert!(claim().is_none(), "结果未知时重复发送可能刷屏");
+    }
+
+    #[test]
+    fn dedup_capacity_never_evicts_inflight_cards() {
+        let mut history = CardHistory::default();
+        let key = |n: usize| Arc::new(("G".to_string(), n.to_string()));
+        let now = Instant::now();
+        for i in 0..DEDUP_MAX_CARDS {
+            assert!(history.reserve(&key(i), now));
+        }
+        assert!(!history.reserve(&key(DEDUP_MAX_CARDS), now));
+        history.sent.push_back((now, key(1)));
+        assert!(history.reserve(&key(DEDUP_MAX_CARDS), now));
+        assert!(history.keys.contains(&key(0)));
+        assert!(!history.keys.contains(&key(1)));
+        assert_eq!(history.keys.len(), DEDUP_MAX_CARDS);
+    }
 
     #[test]
     fn uid_must_be_pure_digits() {

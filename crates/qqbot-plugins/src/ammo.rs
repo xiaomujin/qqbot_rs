@@ -317,8 +317,9 @@ impl AmmoPlugin {
 
         // 24 位十六进制 → 详情视图；否则当关键词搜。
         let markdown = if is_item_id(raw) {
-            let ammo = match store.get_ammo(raw).await {
-                Ok(Some(ammo)) => ammo,
+            // 价格与弹道必须来自同一次刷新，缺物品时退回纯弹道视图。
+            let (ammo, item) = match store.ammo_detail(raw).await {
+                Ok(Some(detail)) => detail,
                 Ok(None) => {
                     let hint = self.empty_hint(store, "没有这个 id 对应的弹药").await;
                     let _ = ctx.reply.text(hint).await;
@@ -330,8 +331,6 @@ impl AmmoPlugin {
                     return Handled::Consumed;
                 }
             };
-            // 价格 / 图片 / 链接在物品表里。读不到就退化成纯弹道视图 —— 不是错误。
-            let item = store.get_item(raw).await.unwrap_or(None);
             render_detail(&ammo, item.as_ref())
         } else {
             let tokens = query_tokens(raw);
@@ -358,9 +357,11 @@ impl AmmoPlugin {
         };
 
         if let Err(err) = ctx.reply.markdown(markdown).await {
-            // 不降级成纯文本摘要：用户已经等了同样久，再发一条更难看的消息没有意义。
             tracing::warn!(error = %err, hint = err.hint().unwrap_or("-"), "弹药消息发送失败");
-            let _ = ctx.reply.text(format!("弹药消息发送失败：{err}")).await;
+            // 响应丢失时原消息可能已经送达。只有明确失败才补发固定文案。
+            if !matches!(err, qqbot_core::CoreError::DeliveryUnknown) {
+                let _ = ctx.reply.text("弹药消息发送失败，请稍后再试").await;
+            }
         }
         Handled::Consumed
     }

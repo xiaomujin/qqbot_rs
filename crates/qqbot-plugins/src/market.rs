@@ -190,7 +190,9 @@ impl MarketPlugin {
             // 不降级成文本摘要：Markdown 发不出去时再发一条「两行一件」的纯文本
             // 只会更难看，而且用户已经等了同样久。失败就明说失败。
             tracing::warn!(error = %err, hint = err.hint().unwrap_or("-"), "跳蚤消息发送失败");
-            let _ = ctx.reply.text(format!("跳蚤消息发送失败：{err}")).await;
+            if !matches!(err, qqbot_core::CoreError::DeliveryUnknown) {
+                let _ = ctx.reply.text("跳蚤消息发送失败，请稍后再试").await;
+            }
         }
         Handled::Consumed
     }

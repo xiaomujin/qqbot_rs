@@ -15,10 +15,10 @@ Rust workspace 实现的 QQ 官方 API v2 机器人（群聊 / 单聊，不含�
 | 项 | 值 |
 |---|---|
 | edition / resolver | `2024` / `3` |
-| MSRV | **1.88**（edition 2024 要 1.85，rusqlite 0.40.2 要 1.88，取高者） |
+| MSRV | **1.100**，项目通过 `rust-toolchain.toml` 固定 Rust **1.100.0** 并安装 Clippy |
 | 结构 | 7 个 crate（`crates/*`）+ 根 package（**lib + bin**，`src/`）—— 装配在 lib 里，e2e 才引用得到 |
 | lint 策略 | `unsafe_code = "deny"`、clippy `correctness = "deny"`，**零警告** |
-| 测试基线 | 391 项，全绿 |
+| 测试基线 | 离线 424 项通过，另有 6 项忽略（含文档示例） |
 | 运行时依赖 | 无。单静态二进制，不需要 Redis / 外部数据库 / Node / Chromium |
 
 ---
@@ -112,8 +112,8 @@ debug 唯一比 release 强的地方是整数溢出检查：`retention_days * DA
 
 2. **绝不给 `qqbot` 传 `main.rs` 未列出的子命令。**
    只接受 `run` / `check` / `self-test` / `help`。
-   其它任何值（例如 `stats`）只会打印一行 `未知模式`，然后**回退到 `run()`** ——
-   于是一个意料之外的第二个实例连上网关。两个实例同时在线会导致**同一群消息被回复两次**。
+   当前版本遇到其它值或多余参数会在加载配置前报错退出。历史版本会回退到 `run()`，
+   两个实例同时在线会导致**同一群消息被回复两次**。只用纯参数解析单测验证错误输入。
 
 3. **绝不同时运行两个实例。** 重启前先确认旧进程已退出。
    排查时用 `Get-Process qqbot`（注意：进程多于一个时它返回**数组**，不要直接做算术）。
@@ -199,7 +199,7 @@ cargo check -p qqbot
                                                           OpenAPI 发送
 ```
 
-`main.rs` 的事件循环里，`dispatcher.handle()` **必须派生（spawn）出去**，不能在
+`src/runtime.rs` 的事件循环里，`dispatcher.handle_received()` **必须派生（spawn）出去**，不能在
 `select!` 分支里直接 `await` —— 否则并发信号量只能拿到 1 个许可，一条慢命令
 （如词云）会阻塞所有消息处理。这个注释在代码里，改之前先读。
 
@@ -225,7 +225,7 @@ cargo check -p qqbot
 
 - **注释与文档用中文**，与现有代码保持一致。公共项写 `///`。
   踩过的坑要在代码里留下「为什么」，不要只写「做了什么」。
-- **edition 2024**：let-chains 可用（`if let Some(x) = a && cond`，Rust 1.88+ 稳定）。
+- **edition 2024**：let-chains 可用（`if let Some(x) = a && cond`）。
   这类写法会让 clippy 的 `collapsible_if` 更敏感 —— 按提示合并，**不要**用 `#[allow]`。
 - **依赖只在根 `Cargo.toml` 的 `[workspace.dependencies]` 声明一次**，
   成员一律 `{ workspace = true }`，需要额外 feature 时在成员里追加（feature 是叠加的）。
@@ -270,7 +270,7 @@ cargo check -p qqbot
 | 存储 schema / 读写线程 / 保留期 | `crates/qqbot-store/src/` |
 | 配置项与环境变量 | `src/config.rs`（新增键要同步 `config.example.toml`） |
 | 装配（服务栈：存储 / 资源库 / 插件 / 分发器） | `src/assembly.rs`。产品（`assemble`）与 e2e（`assemble_with`）**共用这一份** —— 不要再在别处拼一遍装配 |
-| CLI、网关连接与事件主循环 | `src/main.rs`（网关刻意不进 `assemble`：e2e 是直接喂 `Dispatcher` 的） |
+| CLI、网关连接与事件主循环 | `src/main.rs` 负责模式与连接，`src/runtime.rs` 负责接收、派发、统计和退出（e2e 直接喂 `Dispatcher`） |
 
 配置优先级：**环境变量 > `config.toml` > 内置默认值**。
 `config.toml` 已 gitignore，模板是 `config.example.toml`；`QQBOT_CONFIG` 可指定路径。

@@ -15,7 +15,7 @@ use crate::template::TemplateEngine;
 pub struct RenderConfig {
     /// 并发渲染数。resvg 是纯 CPU 工作，取 CPU 核数即可。
     pub workers: usize,
-    /// 单次渲染超时，超时即降级。
+    /// 单次渲染的总预算，包含入队、等待并发许可和渲染。
     pub timeout: Duration,
     /// 结果缓存条数。
     pub cache_capacity: u64,
@@ -124,7 +124,23 @@ struct Metrics {
 struct Job {
     request: RenderRequest,
     key: u64,
+    deadline: tokio::time::Instant,
     ack: oneshot::Sender<Result<RenderedImage, RenderError>>,
+}
+
+impl Job {
+    /// 调用方可能已取消，也可能尚未被唤醒去处理超时。后一种情况要明确回报超时，
+    /// 直接丢弃发送端会让等待中的调用方误判成任务被取消。
+    fn into_pending(self) -> Option<Self> {
+        if self.ack.is_closed() {
+            return None;
+        }
+        if tokio::time::Instant::now() >= self.deadline {
+            let _ = self.ack.send(Err(RenderError::Timeout));
+            return None;
+        }
+        Some(self)
+    }
 }
 
 /// 渲染服务。
@@ -229,24 +245,29 @@ impl RenderService {
             return Ok((*hit).clone());
         }
 
+        // 入队和等结果共用一个计时器。队列满时 send 本身就会等，不能只给回执限时。
+        let budget = tokio::time::sleep(self.timeout);
         let (ack_tx, ack_rx) = oneshot::channel();
         let job = Job {
             request: RenderRequest { scale, ..req },
             key,
+            deadline: budget.deadline(),
             ack: ack_tx,
         };
 
-        self.tx.send(job).await.map_err(|_| RenderError::Closed)?;
-
-        match tokio::time::timeout(self.timeout, ack_rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(RenderError::Canceled),
-            Err(_) => {
-                self.metrics.timed_out.fetch_add(1, Ordering::Relaxed);
-                metrics::counter!("qqbot_render_timeout_total").increment(1);
-                Err(RenderError::Timeout)
-            }
+        let result = tokio::select! {
+            biased;
+            _ = budget => Err(RenderError::Timeout),
+            result = async {
+                self.tx.send(job).await.map_err(|_| RenderError::Closed)?;
+                ack_rx.await.unwrap_or(Err(RenderError::Canceled))
+            } => result,
+        };
+        if matches!(result, Err(RenderError::Timeout)) {
+            self.metrics.timed_out.fetch_add(1, Ordering::Relaxed);
+            metrics::counter!("qqbot_render_timeout_total").increment(1);
         }
+        result
     }
 }
 
@@ -259,6 +280,7 @@ async fn dispatcher(
     metrics: Arc<Metrics>,
 ) {
     while let Some(job) = rx.recv().await {
+        let Some(mut job) = job.into_pending() else { continue };
         if job.request.cache && let Some(hit) = cache.get(&job.key) {
             metrics.hits.fetch_add(1, Ordering::Relaxed);
             let _ = job.ack.send(Ok((*hit).clone()));
@@ -268,7 +290,14 @@ async fn dispatcher(
         metrics::counter!("qqbot_render_cache_total", "result" => "miss").increment(1);
 
         // 并发已满时在此等待 → recv 暂停 → 队列填满 → 调用方背压。
-        let Ok(permit) = sem.clone().acquire_owned().await else { break };
+        let permit = tokio::select! {
+            _ = job.ack.closed() => continue,
+            permit = sem.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
+        let Some(job) = job.into_pending() else { continue };
 
         let engine = engine.clone();
         let renderer = renderer.clone();
@@ -277,6 +306,8 @@ async fn dispatcher(
 
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            // blocking 线程池也可能排队。真正开工前再检查一次，已开工的渲染允许完成。
+            let Some(job) = job.into_pending() else { return };
             let result = render_one(&engine, &renderer, &job.request);
             match &result {
                 Ok(img) => {
@@ -342,6 +373,61 @@ mod tests {
             default_scale: 2.0,
             queue_capacity: 8,
         })
+    }
+
+    #[tokio::test]
+    async fn full_queue_uses_the_same_timeout_as_rendering() {
+        let mut s = svc();
+        s.timeout = Duration::from_millis(30);
+        // 只占队列槽位，不发送任务。即使调度器空闲，调用也只能在入队阶段超时。
+        let _full = s.tx.reserve_many(s.tx.max_capacity()).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), s.render_svg("unused"))
+            .await.expect("入队等待未受渲染预算约束");
+        assert!(matches!(result, Err(RenderError::Timeout)));
+        assert_eq!(s.stats().timed_out, 1);
+    }
+
+    #[test]
+    fn abandoned_jobs_do_not_render_when_workers_are_released() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time().max_blocking_threads(1).build().unwrap();
+        rt.block_on(async {
+            let mut s = RenderService::new(RenderConfig {
+                workers: 1,
+                queue_capacity: 1,
+                timeout: Duration::from_secs(120),
+                ..RenderConfig::default()
+            });
+            // 占住唯一的 blocking 线程：第一个任务拿到许可但还未开工，第二个等许可。
+            let (started, ready) = oneshot::channel();
+            let (release, blocked) = oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = blocked.blocking_recv();
+            });
+            ready.await.unwrap();
+            let first = s.clone();
+            let task = tokio::spawn(async move { first.render_svg("已取消").await });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while s.stats().misses == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            s.timeout = Duration::from_millis(30);
+            assert!(matches!(s.render_svg("已过期").await, Err(RenderError::Timeout)));
+
+            // 用下一次成功的渲染作屏障。前两个请求都是非法 SVG，执行过任一个就会计入失败。
+            release.send(()).unwrap();
+            s.timeout = Duration::from_secs(120);
+            s.render_svg(r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>"#)
+                .await.unwrap();
+            let stats = s.stats();
+            assert_eq!(stats.timed_out, 1);
+            assert_eq!(stats.failed, 0);
+            assert_eq!(stats.rendered, 1);
+        });
     }
 
     #[tokio::test]

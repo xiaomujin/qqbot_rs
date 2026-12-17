@@ -15,6 +15,8 @@
 
 ## 快速开始
 
+工作区最低支持 **Rust 1.100**。使用 rustup 时，在仓库内运行 `cargo` 会按 [rust-toolchain.toml](rust-toolchain.toml) 选择 **1.100.0** 和 Clippy。首次使用需要下载工具链，也可提前运行 `rustup toolchain install 1.100.0 --profile minimal --component clippy`。
+
 ### 1. 配置
 
 任选一种（优先级从高到低）：
@@ -41,7 +43,11 @@ cargo run -- self-test     # 离线渲染自检（无需网络与凭据）
 `render.timeout_secs`（默认 5 秒）而降级成文字；debug 只用来 `cargo check` /
 `test` / `clippy`。长期部署用独立的 `run\` 目录（`.\deploy.ps1`），见[部署](#部署)。
 
-日志级别用 `RUST_LOG` 控制，例如 `RUST_LOG=debug`。
+无参数和显式 `run` 才会启动在线实例。未知模式或多余参数会在读取配置前报错退出。
+
+日志级别用 `RUST_LOG` 控制，例如 `RUST_LOG=debug`。每分钟的「运行统计」汇总在途数、
+派发丢弃、网关排队与插件耗时峰值、渲染超时、消息库积压及写入失败。入站消息日志用正文长度和附件数量代替正文与附件地址。
+任务容量、过载策略、关停行为及离线验收方法见[五轮重构计划](docs/refactor-plan.md)。
 
 ### 3. 群里 @ 机器人
 
@@ -113,8 +119,8 @@ cp config.example.toml config.toml
 | `wordcloud_window_days` | `QQBOT_WORDCLOUD_WINDOW_DAYS` | `30` | 词云统计窗口 |
 | `log_level` | `RUST_LOG` | `info` | 日志级别 |
 | `session_shards` | `QQBOT_SESSION_SHARDS` | CPU 核数 × 2 | 会话分片数 |
-| `dispatch_concurrency` | `QQBOT_DISPATCH_CONCURRENCY` | `16` | 单条事件处理的最大并发 |
-| `render.timeout_secs` | `QQBOT_RENDER_TIMEOUT_SECS` | `5` | 单次渲染超时（秒），超时降级为纯文本 |
+| `dispatch_concurrency` | `QQBOT_DISPATCH_CONCURRENCY` | `16` | 同时执行的普通消息插件链上限。互动回执使用独立任务容量 |
+| `render.timeout_secs` | `QQBOT_RENDER_TIMEOUT_SECS` | `5` | 渲染总预算（秒），含排队及等待执行。过期且未启动的工作跳过 |
 | `daily.token` | `QQBOT_DAILY_TOKEN` | 空 | 早报接口令牌。**留空则不注册 `日报` 指令** |
 | `daily.api_url` | `QQBOT_DAILY_API_URL` | alapi 早报 | 早报接口地址（任何返回 `data.image` 的接口都能换） |
 | `daily.cache_secs` | `QQBOT_DAILY_CACHE_SECS` | `1800` | 早报缓存时长（1 ~ 86400） |
@@ -194,7 +200,7 @@ ctx.reply.svg(svg).await?;
 ## 测试与自检
 
 ```bash
-cargo test --workspace        # 391 项测试（含端到端）
+cargo test --workspace        # 离线基线 424 项通过（含端到端），另有 6 项忽略
 cargo test --test end_to_end  # 只跑收发链路端到端
 cargo test -p qqbot-gateway --test gateway_protocol  # 只跑网关协议（Identify/Resume/分片/op9）
 cargo test -p qqbot-store     # 只跑存储：幂等 / 隔离 / 保留期边界 / 不阻塞
@@ -230,7 +236,7 @@ cargo run -p qqbot-store --example seed -- data/qqbot.db 400 "旧消息"
 
 ## 部署
 
-需要 **Rust 1.88+**（edition 2024 要 1.85，rusqlite 0.40.2 要 1.88，取较高者）。
+构建环境使用项目固定的 **Rust 1.100.0**，运行已编译的机器人无需安装 Rust。
 SQLite 走 `rusqlite` 的 `bundled` 特性，源码随依赖一起编译，**无需预装 SQLite**。
 
 发布与测试用**两个互不相干的运行目录**，同一份代码、各自一份配置与数据：
@@ -246,6 +252,7 @@ SQLite 走 `rusqlite` 的 `bundled` 特性，源码随依赖一起编译，**无
 ```powershell
 copy config.toml run\config.toml   # 首次：发布目录自带一份配置
 .\deploy.ps1                       # 构建 release → 部署到 run\ → 重启
+.\deploy.ps1 -NoRestart            # 仍会停旧实例、替换文件，保持停止状态
 .\dev.ps1                          # 测试：构建 debug → 从 target\devrun 重启
 # Windows PowerShell 5.1 也能跑：脚本会自己切到 pwsh（有的话），哈希走 .NET 不依赖模块
 pwsh -File .\deploy.ps1            # 想显式指定解释器就这么写
@@ -256,8 +263,7 @@ pwsh -File .\deploy.ps1            # 想显式指定解释器就这么写
 2026-11 有一次在某个宿主里那个 cmdlet 加载不到，脚本在**已经停掉实例之后**才报错，白停了一次。
 `run\` 只依赖自己：二进制静态链接、模板编译期嵌入，运行时只读自己的
 `config.toml` 与 `data\`，不读仓库里的任何文件（`.gitignore` 已忽略 `/run`）。
-⚠️ 它**必须**自带 `config.toml` —— 程序会从工作目录**向上**找配置，缺了就静默用上
-仓库根那份，「独立」就成假的，而启动照样成功。
+发布脚本在停机前检查配置是否存在，启动时显式指定发布目录的配置路径。手动启动时仍须注意程序会从工作目录向上查找配置。
 
 **同一 AppID 只能有一个实例在线**，否则同一条消息会被回两遍 —— 所以两个脚本都会先停掉
 所有 `qqbot` 进程：**测试期间发布实例是停着的**，这是刻意的（要一边测一边正常服务，
@@ -284,6 +290,7 @@ crates/
 └─ qqbot-plugins/   业务插件（帮助 / 骰子 / 词云 / 日报 / 资源 / 塔科夫 / BA）
 src/
 ├─ lib.rs           库入口：re-export 装配与配置（集成测试走的就是这条路）
+├─ runtime.rs       有界任务派发、周期统计与退出收尾
 ├─ assembly.rs      装配：Config + PluginsConfig → App（产品与 e2e 共用一份）
 ├─ main.rs          组合根：CLI、网关连接、事件循环
 └─ config.rs        配置加载（环境变量 > config.toml > 默认值）

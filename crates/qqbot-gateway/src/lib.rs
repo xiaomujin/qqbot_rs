@@ -26,6 +26,10 @@ pub enum GatewayError {
     #[error("网关在 Hello 之前关闭了连接")]
     ClosedBeforeHello,
 
+    /// 单次网关操作超过时限，当前连接不可继续使用。
+    #[error("网关操作超时：{0}")]
+    Timeout(&'static str),
+
     #[error("事件通道已关闭")]
     EventChannelClosed,
 

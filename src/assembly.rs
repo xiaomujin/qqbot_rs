@@ -7,7 +7,7 @@
 //! 就不可能再出现。
 //!
 //! **网关不在这里**：它要建立真实的 WebSocket 长连接，而 e2e 是直接把事件喂给
-//! `Dispatcher` 的。`main.rs` 负责 `spawn_gateway` 与事件主循环。
+//! `Dispatcher` 的。`main.rs` 负责 `spawn_gateway`，`runtime.rs` 管理事件主循环。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +27,8 @@ use crate::config::Config;
 
 /// 装配好的服务栈（不含网关）。
 pub struct App {
+    /// 定时清理与数据刷新随装配结果一起释放，避免提前退出时后台任务继续持库。
+    pub background: BackgroundTasks,
     /// 与 [`Services`] 内部**同一个** `ApiClient`（克隆共享同一个 token 缓存）。
     ///
     /// 网关（`main.rs` 的 `spawn_gateway`）用它，所以进程里只有一份 token 缓存。
@@ -42,6 +44,32 @@ pub struct App {
     pub resources: Option<ResourcesConfig>,
     /// 注册的路由条数（启动日志与帮助表都用它）。
     pub route_count: usize,
+}
+
+/// 仅负责定时任务的生命周期。正常退出时等待取消完成，启动失败时由 Drop 兜底。
+#[derive(Default)]
+pub struct BackgroundTasks(Vec<tokio::task::JoinHandle<()>>);
+
+impl BackgroundTasks {
+    /// 停止并回收所有定时任务。
+    pub async fn stop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+        for task in self.0.drain(..) {
+            if let Err(err) = task.await && !err.is_cancelled() {
+                tracing::error!(error = %err, "定时任务异常退出");
+            }
+        }
+    }
+}
+
+impl Drop for BackgroundTasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
 }
 
 /// 产品路径：插件配置由 [`Config`] 推导（全部指向真实上游）。
@@ -64,6 +92,7 @@ pub async fn assemble(cfg: &Config) -> Result<App> {
 /// 同 [`assemble`]。
 pub async fn assemble_with(cfg: &Config, mut plugins: PluginsConfig) -> Result<App> {
     let api = ApiClient::new(cfg.api_config())?;
+    let mut background = BackgroundTasks::default();
 
     let media = MediaUploader::new(api.clone());
     let render = RenderService::new(cfg.render.clone());
@@ -79,7 +108,7 @@ pub async fn assemble_with(cfg: &Config, mut plugins: PluginsConfig) -> Result<A
         Some(sc) => match MessageStore::open_async(sc.clone()).await {
             Ok(s) => {
                 // 第一次 tick 立即触发 → 进程启动就会清理一次过期消息
-                s.spawn_sweeper();
+                background.0.push(s.spawn_sweeper());
                 tracing::info!(
                     path = %sc.path.display(),
                     retention_days = sc.retention_days(),
@@ -136,9 +165,10 @@ pub async fn assemble_with(cfg: &Config, mut plugins: PluginsConfig) -> Result<A
     plugins.resources = resources.clone();
 
     let mut router = Router::new();
-    qqbot_plugins::register(&mut router, store.clone(), &plugins)
+    let refresh = qqbot_plugins::register(&mut router, store.clone(), &plugins)
         .await
         .context("初始化插件失败")?;
+    background.0.extend(refresh);
     let route_count = router.len();
 
     let dispatcher = Arc::new(Dispatcher::new(
@@ -152,6 +182,7 @@ pub async fn assemble_with(cfg: &Config, mut plugins: PluginsConfig) -> Result<A
     ));
 
     Ok(App {
+        background,
         api,
         services,
         dispatcher,

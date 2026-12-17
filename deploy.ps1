@@ -26,13 +26,18 @@
 #    现在脚本自己把 vcvars64.bat 的环境**导入当前进程**，缺 link.exe 才继续往下走。
 param([switch]$NoRestart)
 
+if ($args.Count -gt 0) { throw '用法: .\deploy.ps1 [-NoRestart]' }
+
 # 能用 pwsh 就切过去：两代 PowerShell 的模块解析规则不同，脚本自身的环境要一致。
 # 用环境变量做哨兵，避免 pwsh 又把自己当成 5.1 再拉一次。
 if ($PSVersionTable.PSEdition -eq 'Desktop' -and -not $env:QQBOT_DEPLOY_REEXEC) {
     $pwsh = Get-Command pwsh -ErrorAction SilentlyContinue
     if ($pwsh) {
         $env:QQBOT_DEPLOY_REEXEC = '1'
-        & $pwsh.Source -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @args
+        # 已绑定的开关不在 $args 里，必须显式转交给新进程。
+        $forward = @()
+        if ($NoRestart) { $forward += '-NoRestart' }
+        & $pwsh.Source -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @forward
         exit $LASTEXITCODE
     }
 }
@@ -138,7 +143,6 @@ foreach ($f in 'live.log', 'live.err.log') {
     if (Test-Path $p) { Move-Item -Force $p "$p.prev" }
 }
 
-$env:RUST_LOG = 'info'
 $start = @{
     FilePath               = $exe
     ArgumentList           = 'run'
@@ -147,7 +151,18 @@ $start = @{
     RedirectStandardError  = (Join-Path $run 'logs\live.err.log')
     WindowStyle            = 'Hidden'
 }
-Start-Process @start
+$previousConfig = $env:QQBOT_CONFIG
+$previousLog = $env:RUST_LOG
+try {
+    $env:RUST_LOG = 'info'
+    $env:QQBOT_CONFIG = $cfg
+    Start-Process @start
+}
+finally {
+    # 后续在当前终端跑测试时不能沿用发布配置。
+    $env:QQBOT_CONFIG = $previousConfig
+    $env:RUST_LOG = $previousLog
+}
 Start-Sleep -Seconds 6
 
 # Start-Process 成功不代表进程活着（起不来会立刻退出），必须确认它还在

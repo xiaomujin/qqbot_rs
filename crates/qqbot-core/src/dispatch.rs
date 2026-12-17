@@ -1,5 +1,6 @@
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
@@ -34,12 +35,13 @@ impl Default for DispatchConfig {
 
 /// 事件分发器：去重 → 登记被动窗口 → 路由。
 pub struct Dispatcher {
-    /// 用 `Arc` 持有：互动事件必须派生到独立任务里处理，
-    /// 而派生要求 `'static`，不能借用 `&self`。
-    router: Arc<Router>,
+    router: Router,
+    commands: crate::CommandIndex,
     services: Arc<Services>,
     dedup: Cache<String, ()>,
     sem: Arc<Semaphore>,
+    max_wait_ms: AtomicU64,
+    max_run_ms: AtomicU64,
 }
 
 impl Dispatcher {
@@ -49,10 +51,13 @@ impl Dispatcher {
             .time_to_live(cfg.dedup_ttl)
             .build();
         Self {
-            router: Arc::new(router),
+            commands: router.command_index(),
+            router,
             services,
             dedup,
             sem: Arc::new(Semaphore::new(cfg.concurrency.max(1))),
+            max_wait_ms: AtomicU64::new(0),
+            max_run_ms: AtomicU64::new(0),
         }
     }
 
@@ -64,8 +69,31 @@ impl Dispatcher {
         &self.services
     }
 
-    /// 处理一个网关事件。
+    /// 取出并清零本周期普通消息的最大许可等待和插件执行时间（毫秒）。
+    pub fn take_latency_peaks(&self) -> (u64, u64) {
+        (self.max_wait_ms.swap(0, Ordering::Relaxed), self.max_run_ms.swap(0, Ordering::Relaxed))
+    }
+
+    /// 本地注入的事件从调用时开始计时。
     pub async fn handle(&self, event: Arc<Event>) {
+        self.handle_received(Instant::now(), event).await;
+    }
+
+    // 消息和互动都可能被多个 worker 同时处理。原子占位成功者才有权产生副作用。
+    fn first_delivery(&self, kind: &str, id: &str) -> bool {
+        // 同时等待同一次初始化的调用都可能拿到 is_fresh 的条目。
+        // 仅执行 get_with 初始化闭包的调用者有权处理事件。
+        let mut fresh = false;
+        self.dedup.get_with(format!("{kind}:{id}"), || fresh = true);
+        if !fresh {
+            metrics::counter!("qqbot_events_dedup_total").increment(1);
+        }
+        fresh
+    }
+
+    /// 接收时刻来自网关，队列中的等待也计入被动窗口和互动回执预算。
+    /// 调用方并发派发并负责回收整个事件任务，包括互动回执。
+    pub async fn handle_received(&self, received: Instant, event: Arc<Event>) {
         // 指标标签要求 'static，这里转成 owned String。
         metrics::counter!("qqbot_events_total", "name" => event.name().to_string()).increment(1);
 
@@ -82,28 +110,12 @@ impl Dispatcher {
                 tracing::info!("事件补发完成（RESUMED）");
             }
             Event::C2cMessage(m) | Event::GroupAtMessage(m) | Event::GroupMessage(m) => {
-                self.handle_message(event.name(), m.clone()).await;
+                self.handle_message(received, event.name(), m.clone()).await;
             }
             Event::Interaction(i) => {
-                // 1) 幂等：同一个 interaction_id 只能回应一次，重推直接丢弃。
-                //    去重放在派生**之前** —— `dedup` 的 get/insert 不是原子操作，
-                //    放进 spawn 里两个重推事件可能同时通过检查。
-                let key = format!("{}:{}", event.name(), i.id);
-                if self.dedup.get(&key).is_some() {
-                    metrics::counter!("qqbot_events_dedup_total").increment(1);
-                    tracing::debug!(interaction_id = %i.id, "重复互动事件，已忽略");
-                    return;
+                if self.first_delivery(event.name(), &i.id) {
+                    handle_interaction(self.services.clone(), &self.router, i, received).await;
                 }
-                self.dedup.insert(key, ());
-
-                // 2) 官方给互动事件的回应超时只有 3 秒，这条路径要先走一次 HTTP。
-                //    派生出去：事件循环立刻返回，也不占用 dispatch 的并发许可。
-                let services = self.services.clone();
-                let router = self.router.clone();
-                let interaction = i.clone();
-                tokio::spawn(async move {
-                    handle_interaction(services, router, interaction).await;
-                });
             }
             other => {
                 // 其余事件（加群、被撤回、开关变更等）在排障时同样需要可见
@@ -112,23 +124,22 @@ impl Dispatcher {
         }
     }
 
-    async fn handle_message(&self, name: &str, message: Arc<qqbot_api::MessageEvent>) {
-        // 1) 幂等：相同 msg_id 可能被多次推送
-        let key = format!("{name}:{}", message.id);
-        if self.dedup.get(&key).is_some() {
-            metrics::counter!("qqbot_events_dedup_total").increment(1);
+    async fn handle_message(&self, received: Instant, name: &str, message: Arc<qqbot_api::MessageEvent>) {
+        // 群全量和群 @ 通知可能携带同一条消息，按消息身份去重。
+        if !self.first_delivery("message", &message.id) {
             tracing::debug!(msg_id = %message.id, "重复事件，已忽略");
             return;
         }
-        self.dedup.insert(key, ());
 
-        let Some(target) = message.target() else {
+        let Some(mut ctx) = Ctx::new(self.services.clone(), message.clone()) else {
             tracing::warn!(msg_id = %message.id, "无法推导发送目标，跳过");
             return;
         };
+        ctx.commands = self.commands.clone();
+        let target = &ctx.target;
 
         // 2) 登记被动回复窗口。窗口从**收到消息**开始计时。
-        self.services.sessions.observe(&target, &message.id);
+        self.services.sessions.observe_at(target, &message.id, received);
 
         // 3) 入库。**非阻塞**：store.record 只做一次 try_send，
         //    队列满时丢弃并计数，绝不拖慢消息处理热路径。
@@ -144,93 +155,77 @@ impl Dispatcher {
                 // 与 `Ctx::content()` 用同一份文本 —— 否则「内存语料」与「库语料」
                 // 口径不一致，同一个词云换个路径统计出的结果就不一样。
                 // 保真度不受影响：原文在 `raw` 列。
-                content: message.plain_text().to_string(),
+                content: ctx.content().to_string(),
                 // 原文一并入库：类型里只声明了文档写到的字段，没声明的会在
                 // 反序列化时丢掉 —— 留一份原文，将来才能重新提取。
                 // 附件就在这份原文里：v14 删掉了 `message_attachments` 表，
                 // 收录不再回查历史消息（见 ADR 0002 的修订小节）。
                 raw: message.raw.clone(),
-                created_at: event_unix(&message),
+                created_at: ctx.created_at(),
             });
         }
 
-        let Some(ctx) = Ctx::new(self.services.clone(), message) else {
-            return;
-        };
-
-        // 用 INFO：这是运维判断「事件到底有没有送达」的唯一依据。
-        // 正文截断，避免把整篇消息灌进日志；但**附件地址与元素个数不截断** ——
-        // 「发了图却没被识别」这类问题只能靠它们定位。
-        // 两个来源都要打：v14 之后「回复一张图 + 收录」走的是 `msg_elements` 那条路，
-        // 只打本条消息的附件会让日志显示成「没收到图」，而那正是要排查的场景。
-        // 完整原始载荷见 `qqbot_api::event` 的 DEBUG 日志。
+        // 保留附件来源和数量，临时签名可能出现在附件地址以及正文里。
         tracing::info!(
             event = name,
             msg_id = %ctx.message_id(),
             target = %target.key(),
-            content = %truncate_for_log(ctx.content(), 60),
+            content_bytes = ctx.content().len(),
             attachments = ctx.message.attachments.len(),
-            attachment_url = %ctx
-                .message
-                .first_attachment()
-                .and_then(|a| a.url.as_deref())
-                .unwrap_or("-"),
             quoted = ctx.message.quoted_attachments().count(),
-            quoted_url = %ctx
-                .message
-                .quoted_attachments()
-                .next()
-                .and_then(|a| a.url.as_deref())
-                .unwrap_or("-"),
             elements = ctx.message.msg_elements.len(),
             "收到消息"
         );
 
         // 3) 责任链。用 catch_unwind 隔离插件 panic，避免拖垮整个机器人。
+        let queued = Instant::now();
         let _permit = match self.sem.clone().acquire_owned().await {
             Ok(p) => p,
             Err(_) => return,
         };
 
         let started = Instant::now();
+        self.max_wait_ms.fetch_max(started.duration_since(queued).as_millis() as u64, Ordering::Relaxed);
         match AssertUnwindSafe(self.router.dispatch(&ctx)).catch_unwind().await {
             Ok(Handled::Consumed) => {
                 metrics::counter!("qqbot_dispatch_total", "result" => "consumed").increment(1);
             }
             Ok(Handled::Next) => {
                 metrics::counter!("qqbot_dispatch_total", "result" => "unhandled").increment(1);
-                tracing::debug!(content = %truncate_for_log(ctx.content(), 60), "没有插件处理该消息");
+                tracing::debug!(msg_id = %ctx.message_id(), "没有插件处理该消息");
             }
             Err(_) => {
                 metrics::counter!("qqbot_plugin_panic_total").increment(1);
-                // 与上面两处保持一致：完整正文会灌爆日志，也会把用户内容无截断落盘。
-                tracing::error!(
-                    content = %truncate_for_log(ctx.content(), 60),
-                    "插件 panic 已被隔离"
-                );
+                tracing::error!(msg_id = %ctx.message_id(), "插件 panic 已被隔离");
             }
         }
-        metrics::histogram!("qqbot_dispatch_duration_seconds").record(started.elapsed().as_secs_f64());
+        let elapsed = started.elapsed();
+        self.max_run_ms.fetch_max(elapsed.as_millis() as u64, Ordering::Relaxed);
+        metrics::histogram!("qqbot_dispatch_duration_seconds").record(elapsed.as_secs_f64());
     }
 }
 
 /// 处理按钮回调：先回应官方（3 秒超时），再交给插件责任链。
 ///
-/// ⚠️ 调用方必须把它 `tokio::spawn` 出去 —— 这条路径有网络往返，
-/// 在事件循环里 `await` 会拖住所有消息处理（AGENTS.md 的硬约束）。
+/// 运行在主循环派发的互动任务内，独立于普通消息许可。
 async fn handle_interaction(
     services: Arc<Services>,
-    router: Arc<Router>,
-    event: Box<qqbot_api::event::notice::InteractionCreate>,
+    router: &Router,
+    event: &qqbot_api::event::notice::InteractionCreate,
+    received: Instant,
 ) {
     // 1) 官方要求 3 秒内回应，否则用户端一直转圈。失败只告警：
     //    回应失败不该中断后续的消息发送。
-    if let Err(err) = services
-        .api
-        .respond_interaction(&event.id, InteractionResponse::default())
-        .await
-    {
-        tracing::warn!(interaction_id = %event.id, error = %err, "回应互动事件失败");
+    let deadline = received + Duration::from_secs(3);
+    if Instant::now() >= deadline {
+        tracing::warn!(interaction_id = %event.id, "互动事件排队超时，跳过回执");
+    } else {
+        let ack = services.api.respond_interaction(&event.id, InteractionResponse::default());
+        match tokio::time::timeout_at(deadline.into(), ack).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!(interaction_id = %event.id, error = %err, "回应互动事件失败"),
+            Err(_) => tracing::warn!(interaction_id = %event.id, "回应互动事件超时"),
+        }
     }
 
     // 2) 推导发送目标。
@@ -284,7 +279,7 @@ async fn handle_interaction(
 /// 线上 `timestamp` 有时是 Unix 整数、有时是 RFC3339 字符串，后者不引入日期库
 /// 无法解析。异常值（解析失败、或与当前时间相差超过一天）一律回退到当前时间 ——
 /// 否则一条时间戳异常的旧消息入库后会立刻被保留期清理掉。
-fn event_unix(message: &qqbot_api::MessageEvent) -> i64 {
+pub(crate) fn event_unix(message: &qqbot_api::MessageEvent) -> i64 {
     let now = now_unix();
     match message.timestamp.as_deref().and_then(|s| s.parse::<i64>().ok()) {
         Some(ts) if is_plausible_ts(ts, now) => ts,
@@ -388,6 +383,39 @@ mod tests {
         d.handle(e).await; // 同一个 msg_id，应被去重
 
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_redeliveries_claim_one_handler_and_one_ack() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let mut router = Router::new();
+        router.on_any(Matcher::Any, FnHandler::new("计数", move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Handled::Consumed })
+        }));
+        let d = Arc::new(Dispatcher::new(router, services(), DispatchConfig::default()));
+        for n in 0..100 {
+            let id = format!("M{n}");
+            let payload = format!(r#"{{"id":"{id}","author":{{"member_openid":"U"}},"content":"x","group_openid":"G"}}"#);
+            let barrier = Arc::new(tokio::sync::Barrier::new(8));
+            let mut tasks = tokio::task::JoinSet::new();
+            for dup in 0..8 {
+                let msg = event(if dup % 2 == 0 { "GROUP_AT_MESSAGE_CREATE" } else { "GROUP_MESSAGE_CREATE" }, &payload);
+                let (d, barrier, id) = (d.clone(), barrier.clone(), id.clone());
+                tasks.spawn(async move {
+                    barrier.wait().await;
+                    d.handle(msg).await;
+                    d.first_delivery("INTERACTION_CREATE", &id)
+                });
+            }
+            let mut acks = 0;
+            while let Some(result) = tasks.join_next().await {
+                acks += usize::from(result.unwrap());
+            }
+            assert_eq!(acks, 1);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 100);
     }
 
     /// 责任链遇到 `Consumed` 立刻停下：消息路由与互动事件两条链路规则相同。

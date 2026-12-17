@@ -124,11 +124,8 @@ impl Event {
             return Ok(None);
         };
         let raw = d.get();
-        // 排障用：完整原始载荷。默认关闭（DEBUG 级）。
-        // 需要它是因为 `MessageEvent` 只声明了文档写到的字段 ——
-        // 引用消息、聊天记录这类嵌套结构在文档里只有一句话，
-        // 真实字段名只能从原始 JSON 里看。反序列化会把没声明的字段静默丢掉。
-        tracing::debug!(target: "qqbot_api::event", event = name, payload = raw, "事件原始载荷");
+        // 载荷可含附件签名和消息正文，调试日志也只记事件名与大小。
+        tracing::debug!(target: "qqbot_api::event", event = name, bytes = raw.len(), "解析事件");
         let event_id = event_id.map(str::to_string);
         let with_id = |mut n: RawNotice| {
             n.event_id = event_id.clone();

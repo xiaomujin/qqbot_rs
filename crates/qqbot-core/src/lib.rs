@@ -21,7 +21,7 @@ pub use dispatch::{DispatchConfig, Dispatcher};
 pub use error::CoreError;
 pub use message::{Body, SendRequest};
 pub use plugin::{
-    FnHandler, Handled, Handler, InteractionCtx, Matcher, RouteInfo, Router, Rule, Scope,
+    CommandIndex, FnHandler, Handled, Handler, InteractionCtx, Matcher, RouteInfo, Router, Rule, Scope,
 };
 pub use reply::Reply;
 pub use session::{

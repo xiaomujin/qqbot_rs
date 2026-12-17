@@ -20,11 +20,12 @@
 //! 索引在启动时建一次，此后每次写库成功后重建 —— 只有本进程写，不会不一致。
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{anyhow, Context, Result};
-use qqbot_core::{Ctx, FnHandler, Handled, Handler, Matcher, Router, Rule, Scope};
+use qqbot_core::{CoreError, Ctx, FnHandler, Handled, Handler, Matcher, Router, Rule, Scope};
 use qqbot_media::FileType;
 use qqbot_store::{KeywordEntry, Resource, ResourceScope, ResourceSpec, ResourceStore, SYSTEM_OWNER};
 
@@ -205,7 +206,9 @@ impl Core {
 
         if let Err(err) = self.send(ctx, id).await {
             tracing::warn!(error = %err, keyword, "资源发送失败");
-            self.reply_markdown(ctx, format!("资源发送失败：{err}")).await;
+            if !matches!(err.downcast_ref::<CoreError>(), Some(CoreError::DeliveryUnknown)) {
+                self.reply_markdown(ctx, "资源发送失败，请稍后再试".to_string()).await;
+            }
         }
         Handled::Consumed
     }
@@ -240,7 +243,7 @@ impl Core {
             self.reply_markdown(ctx, self.usage(scope)).await;
             return Handled::Consumed;
         };
-        if RESERVED.contains(&name.as_str()) {
+        if ctx.is_command(name) {
             self.reply_markdown(ctx, format!("{name} 是保留命令名，换一个关键词")).await;
             return Handled::Consumed;
         }
@@ -351,16 +354,10 @@ impl Core {
         let ext = guess_ext(pending.content_type.as_deref(), pending.filename.as_deref(), url);
         let file_name = format!("{}.{ext}", sanitize(name));
         let dir = self.basepath.join(scope.as_str()).join(dir_name(owner));
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .with_context(|| format!("创建目录失败：{}", dir.display()))?;
-        let dest = dir.join(&file_name);
-        tokio::fs::write(&dest, &bytes)
-            .await
-            .with_context(|| format!("写入素材失败：{}", dest.display()))?;
-
         let size = bytes.len() as u64;
-        let id = self.record(scope, owner, name, dest, file_name, None).await?;
+        let id = save_attachment(dir, &ext, bytes, async |dest| {
+            self.record(scope, owner, name, dest, file_name, None).await
+        }).await?;
         Ok((id, size))
     }
 
@@ -406,7 +403,7 @@ impl Core {
             self.reply_markdown(ctx, usage).await;
             return Handled::Consumed;
         };
-        if RESERVED.contains(&alias.as_str()) {
+        if ctx.is_command(alias) {
             self.reply_markdown(ctx, format!("{alias} 是保留命令名，换一个")).await;
             return Handled::Consumed;
         }
@@ -642,6 +639,36 @@ impl Core {
         }
     }
 }
+
+/// 文件名只用于上传展示。净化会让不同关键词同名，磁盘路径必须每次收录独立分配。
+/// 只有本次新建且尚未被接纳的文件可以清理，旧路径可能仍被其它资源或外部引用。
+async fn save_attachment<T>(
+    dir: PathBuf,
+    ext: &str,
+    bytes: Vec<u8>,
+    commit: impl AsyncFnOnce(PathBuf) -> Result<T>,
+) -> Result<T> {
+    let dest = dir.join(format!("{:032x}.{ext}", rand::random::<u128>()));
+    let path = dest.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        // 即使文件名碰撞，create_new 也不会截断已有文件。
+        let mut file = std::fs::File::create_new(&path)?;
+        if let Err(err) = file.write_all(&bytes) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(err);
+        }
+        Ok(())
+    }).await?.context("写入素材失败")?;
+
+    let result = commit(dest.clone()).await;
+    if result.is_err() && let Err(err) = tokio::fs::remove_file(&dest).await {
+        tracing::warn!(error = %err, path = %dest.display(), "收录失败后清理新素材失败");
+    }
+    result
+}
+
 /// 当前消息所属的群。单聊返回 `None`。
 fn group_of(ctx: &Ctx) -> Option<&str> {
     ctx.message.group_openid.as_deref().filter(|g| !g.is_empty())
@@ -764,7 +791,7 @@ pub async fn register_resources(
         }
     }));
 
-    // 显式命令：可见、优先级 0。它们同时是「哪些词不许做关键词」的唯一来源。
+    // 只注册资源管理自身的命令。冲突判断使用包含所有插件的命令快照。
     for cmd in RESERVED {
         router.add(Rule {
             name: (*cmd).to_string(),
@@ -874,6 +901,32 @@ mod tests {
         assert_eq!(guess_ext(None, None, "https://cdn.example.com/abc"), "png");
     }
 
+    #[tokio::test]
+    async fn concurrent_attachments_never_replace_each_other_or_external_files() {
+        let dir = std::env::temp_dir().join(format!("qqbot-resource-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(sanitize("猫!"), sanitize("猫?"));
+        let external = dir.join("猫_.png");
+        std::fs::write(&external, b"external").unwrap();
+        let (first, second) = tokio::join!(
+            save_attachment(dir.clone(), "png", vec![1], async |p| Ok(p)),
+            save_attachment(dir.clone(), "png", vec![2], async |p| Ok(p)),
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_ne!(first, second);
+        // 失败时只能清理这次的文件，先前成功的素材及路径形式引用的文件都必须保留。
+        let failed = save_attachment(dir.clone(), "png", vec![3], async |p| {
+            assert_eq!(std::fs::read(p).unwrap(), [3]);
+            Err::<(), _>(anyhow!("模拟数据库写入失败"))
+        }).await;
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        assert_eq!(std::fs::read(first).unwrap(), [1]);
+        assert_eq!(std::fs::read(second).unwrap(), [2]);
+        assert_eq!(std::fs::read(external).unwrap(), b"external");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn system_owner_maps_to_a_readable_dir() {
         assert_eq!(dir_name(SYSTEM_OWNER), "_system");
@@ -905,5 +958,3 @@ mod tests {
         assert!(RESERVED.contains(&"系统控制者"));
     }
 }
-
-

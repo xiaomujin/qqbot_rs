@@ -1,10 +1,25 @@
 use thiserror::Error;
 
+/// OpenAPI 与分片上传共用的传输错误文案。只返回固定中文原因，避免把地址回发进群。
+pub fn transport_reason(err: &reqwest::Error) -> &'static str {
+    if err.is_timeout() {
+        "请求超时"
+    } else if err.is_connect() {
+        "连接失败"
+    } else if err.is_builder() {
+        "请求构造失败"
+    } else if err.is_body() || err.is_decode() {
+        "响应读取失败"
+    } else {
+        "请求失败"
+    }
+}
+
 /// 协议层统一错误。
 #[derive(Debug, Error)]
 pub enum ApiError {
-    #[error("HTTP 传输错误: {0}")]
-    Http(#[from] reqwest::Error),
+    #[error("HTTP 传输错误: {}", transport_reason(.0))]
+    Http(#[source] reqwest::Error),
 
     #[error("JSON 解析错误: {0}")]
     Json(#[from] serde_json::Error),
@@ -31,6 +46,13 @@ pub enum ApiError {
 
     #[error("通道已关闭")]
     Shutdown,
+}
+
+impl From<reqwest::Error> for ApiError {
+    fn from(err: reqwest::Error) -> Self {
+        // 还要保护 Debug 和错误链。保留原错误类别供 is_retryable 判断。
+        Self::Http(err.without_url())
+    }
 }
 
 impl ApiError {
@@ -97,6 +119,22 @@ mod tests {
 
     fn biz(code: i64) -> ApiError {
         ApiError::Business { code, message: String::new(), trace_id: None }
+    }
+
+    #[tokio::test]
+    async fn transport_error_strips_url_without_losing_the_cause() {
+        // 不支持的协议由 reqwest 本地拒绝，既不会联网，又能拿到真实的带 URL 错误。
+        let raw = reqwest::Client::new()
+            .get("mock://api.invalid/path?token=fake_token")
+            .send().await.unwrap_err();
+        assert!(raw.url().is_some());
+        let err = ApiError::from(raw);
+        assert!(matches!(&err, ApiError::Http(e) if e.url().is_none() && e.is_builder()));
+        assert!(!err.is_retryable());
+        assert!(err.to_string().contains("请求构造失败"));
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains("api.invalid") && !text.contains("fake_token"));
+        }
     }
 
     /// 提示文案与「是否可重试」是两件事：同一个错误码可以既有提示又不可重试。

@@ -9,6 +9,8 @@
 #      所以测试期间线上是停着的；要一边测一边正常服务，得用两个 AppID。
 param()
 
+if ($args.Count -gt 0) { throw '用法: .\dev.ps1' }
+
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dev = Join-Path $root 'target\devrun'
@@ -19,18 +21,19 @@ if ($LASTEXITCODE -ne 0) { throw 'cargo build 失败' }
 
 New-Item -ItemType Directory -Force -Path $dev | Out-Null
 $exe = Join-Path $dev 'qqbot.exe'
-Copy-Item -Force $built $exe
-if ((Get-FileHash $built).Hash -ne (Get-FileHash $exe).Hash) {
-    throw '二进制没换成功：旧实例还在跑？'
+$tmp = "$exe.new"
+Copy-Item -Force $built $tmp
+if ((Get-FileHash $built).Hash -ne (Get-FileHash $tmp).Hash) {
+    throw '测试副本校验失败，旧实例未停止'
 }
 
 Get-Process qqbot -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 2
 if (@(Get-Process qqbot -ErrorAction SilentlyContinue).Count -ne 0) { throw '旧实例没退干净' }
+Move-Item -Force $tmp $exe
 
 $log = Join-Path $root 'target\live.log'
 Remove-Item $log -ErrorAction SilentlyContinue
-$env:RUST_LOG = 'info'
 $start = @{
     FilePath               = $exe
     ArgumentList           = 'run'
@@ -39,7 +42,12 @@ $start = @{
     RedirectStandardError  = (Join-Path $root 'target\live.err.log')
     WindowStyle            = 'Hidden'
 }
-Start-Process @start
+$previousLog = $env:RUST_LOG
+try {
+    $env:RUST_LOG = 'info'
+    Start-Process @start
+}
+finally { $env:RUST_LOG = $previousLog }
 Start-Sleep -Seconds 6
 
 Get-Process qqbot | Select-Object Id, Path | Format-Table -AutoSize

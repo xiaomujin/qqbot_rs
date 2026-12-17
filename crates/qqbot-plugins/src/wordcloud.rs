@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,9 +18,16 @@ const MIN_DISTINCT: usize = 3;
 /// 最多同时跟踪多少个会话，防止 `HashMap` 只增不减。
 const MAX_SESSIONS: usize = 2048;
 
+/// 内存兜底也要能回答「谁在什么时候说了这句话」。
+struct Sample {
+    text: String,
+    sender: Option<String>,
+    created_at: i64,
+}
+
 /// 语料仓库。会话数按 FIFO 上限淘汰，单会话消息数按 `limit` 滚动覆盖。
 struct History {
-    sessions: HashMap<String, VecDeque<String>>,
+    sessions: HashMap<String, VecDeque<Sample>>,
     /// 会话的插入顺序，用于 FIFO 淘汰。
     order: VecDeque<String>,
     max_sessions: usize,
@@ -31,14 +38,14 @@ impl History {
         Self { sessions: HashMap::new(), order: VecDeque::new(), max_sessions }
     }
 
-    fn record(&mut self, key: &str, text: &str, limit: usize) {
+    fn record(&mut self, key: &str, sample: Sample, limit: usize) {
         // 快路径：会话已存在。原来走 contains_key + entry 两次哈希，
         // 并且无条件多分配一次 key.to_string() —— 而这条路才是常态。
         if let Some(queue) = self.sessions.get_mut(key) {
             if queue.len() >= limit {
                 queue.pop_front();
             }
-            queue.push_back(text.to_string());
+            queue.push_back(sample);
             return;
         }
 
@@ -53,15 +60,15 @@ impl History {
         }
         self.order.push_back(key.to_string());
 
-        let queue = self.sessions.entry(key.to_string()).or_default();
-        if queue.len() >= limit {
-            queue.pop_front();
-        }
-        queue.push_back(text.to_string());
+        self.sessions.entry(key.to_string()).or_default().push_back(sample);
     }
 
-    fn texts(&self, key: &str) -> Vec<String> {
-        self.sessions.get(key).map(|q| q.iter().cloned().collect()).unwrap_or_default()
+    fn texts(&self, key: &str, sender: Option<&str>, since: i64) -> Vec<String> {
+        let Some(queue) = self.sessions.get(key) else { return Vec::new() };
+        queue.iter()
+            .filter(|s| s.created_at >= since && sender.is_none_or(|id| s.sender.as_deref() == Some(id)))
+            .map(|s| s.text.clone())
+            .collect()
     }
 
     fn len_of(&self, key: &str) -> usize {
@@ -82,9 +89,6 @@ pub struct WordCloudPlugin {
     /// 统计窗口：只看最近这段时间的消息。
     window: Duration,
     history: Arc<Mutex<History>>,
-    /// 已知命令名。命令调用不该算作语料 —— 否则「词云」自己会变成高频词，
-    /// 词云里出现「词云」是自指的噪声。
-    commands: Arc<RwLock<Vec<String>>>,
     /// 分词器。`Jieba::new()` 要加载内置词典，只构造一次并跨 Handler 共享。
     jieba: Arc<Jieba>,
     limit: usize,
@@ -151,40 +155,9 @@ impl WordCloudPlugin {
             store: None,
             window: DEFAULT_WINDOW,
             history: Arc::new(Mutex::new(History::new(MAX_SESSIONS))),
-            commands: Arc::new(RwLock::new(Vec::new())),
             jieba: Arc::new(Jieba::new()),
             limit,
         }
-    }
-
-    /// 注册完成后回填命令表（命令名可从 `RouteInfo.matcher` 推导）。
-    pub fn set_commands(&self, commands: Vec<String>) {
-        if let Ok(mut guard) = self.commands.write() {
-            *guard = commands;
-        }
-    }
-
-    /// 该消息是否是命令调用（首词命中任一命令）。不取锁的纯判断，便于批量复用。
-    fn is_command_in(commands: &[String], text: &str) -> bool {
-        let first = text.split_whitespace().next().unwrap_or("");
-        if first.is_empty() {
-            return false;
-        }
-        commands.iter().any(|cmd| cmd == first)
-    }
-
-    /// 批量过滤掉命令调用。
-    ///
-    /// **只取一次读锁** —— 原来每条语料都要重新 `read()` 一次，
-    /// 500 条语料就是 500 次加解锁。
-    fn filter_corpus(&self, texts: Vec<String>) -> Vec<String> {
-        let Ok(commands) = self.commands.read() else {
-            return texts;
-        };
-        texts
-            .into_iter()
-            .filter(|t| !Self::is_command_in(&commands, t))
-            .collect()
     }
 
     /// 当前跟踪的会话数（用于验证内存上限）。
@@ -192,14 +165,30 @@ impl WordCloudPlugin {
         self.history.lock().map(|h| h.sessions.len()).unwrap_or(0)
     }
 
-    fn record(&self, key: &str, text: &str) {
+    fn record_at(&self, key: &str, text: &str, sender: Option<&str>, created_at: i64) {
+        let sample = Sample { text: text.to_string(), sender: sender.map(str::to_string), created_at };
         let Ok(mut history) = self.history.lock() else { return };
-        history.record(key, text, self.limit);
+        history.record(key, sample, self.limit);
     }
 
-    fn memory_texts(&self, key: &str) -> Vec<String> {
-        let raw = self.history.lock().map(|h| h.texts(key)).unwrap_or_default();
-        self.filter_corpus(raw)
+    #[cfg(test)]
+    fn record(&self, key: &str, text: &str) {
+        self.record_at(key, text, None, now_unix());
+    }
+
+    fn select_texts(
+        &self,
+        key: &str,
+        sender: Option<&str>,
+        since: i64,
+        stored: Option<anyhow::Result<Vec<String>>>,
+    ) -> Vec<String> {
+        match stored {
+            Some(Ok(texts)) => return texts,
+            Some(Err(err)) => tracing::warn!(error = %err, "读取消息存储失败，回退到内存语料"),
+            None => {}
+        }
+        self.history.lock().map(|h| h.texts(key, sender, since)).unwrap_or_default()
     }
 
     /// 取该会话的语料。
@@ -211,14 +200,11 @@ impl WordCloudPlugin {
 
         // 「我的」但拿不到发送者 openid 时**不能退化成不限发送者** ——
         // 那会把整个群的话当成「我的」，比报错更难发现。
-        let sender = if cmd.mine { ctx.sender_openid() } else { None };
-        if cmd.mine && sender.is_none() {
-            return Vec::new();
-        }
-
-        let Some(store) = &self.store else {
-            // 内存语料没有时间戳，「今日 / 本周」这类窗口只能退化成「全部内存语料」。
-            return self.memory_texts(&key);
+        let sender = if cmd.mine {
+            let Some(id) = ctx.sender_openid().filter(|id| !id.is_empty()) else { return Vec::new() };
+            Some(id)
+        } else {
+            None
         };
         let scope = if ctx.target.is_group() { Scope::Group } else { Scope::C2c };
         let now = now_unix();
@@ -230,32 +216,35 @@ impl WordCloudPlugin {
                 now.saturating_sub(window_secs)
             }
         };
-        match store.recent_texts(scope, ctx.target.id(), sender, since).await {
-            Ok(texts) => self.filter_corpus(texts),
-            Err(err) => {
-                tracing::warn!(error = %err, "读取消息存储失败，回退到内存语料");
-                self.memory_texts(&key)
-            }
-        }
+        let stored = match &self.store {
+            Some(store) => Some(store.recent_texts(scope, ctx.target.id(), sender, since).await),
+            None => None,
+        };
+        self.select_texts(&key, sender, since, stored)
     }
 
     /// 统计该会话的词频。返回 (词表, 语料条数)。
     pub async fn collect(&self, ctx: &Ctx, cmd: Command) -> (Vec<WordItem>, usize) {
-        let texts = self.gather(ctx, cmd).await;
-        let samples = texts.len();
+        let mut texts = self.gather(ctx, cmd).await;
+        let commands = ctx.commands().clone();
+        let is_group = ctx.is_group();
 
         // 分词是纯 CPU 活，扔到 blocking 线程池，别占住异步运行时。
         let jieba = Arc::clone(&self.jieba);
-        let counts = tokio::task::spawn_blocking(move || count_words(&jieba, &texts))
+        let (counts, samples) = tokio::task::spawn_blocking(move || {
+            // 正则匹配与分词一起移出异步工作线程，两个语料来源使用同一套规则。
+            texts.retain(|text| !commands.matches(is_group, text));
+            (count_words(&jieba, &texts), texts.len())
+        })
             .await
             .unwrap_or_default();
 
         (rank(counts), samples)
     }
 
-    /// 只用内存语料统计（同步）。测试与「未启用存储」时使用。
+    /// 同步查看原始内存语料。实际命令由 collect 按场景过滤。
     pub fn collect_memory(&self, key: &str) -> Vec<WordItem> {
-        let texts = self.memory_texts(key);
+        let texts = self.select_texts(key, None, i64::MIN, None);
         rank(count_words(&self.jieba, &texts))
     }
 
@@ -337,7 +326,7 @@ impl Handler for WordCloudPlugin {
         if ctx.is_group() {
             let text = ctx.content();
             if text.chars().count() >= 2 && !text.starts_with('/') && !text.starts_with('／') {
-                self.record(&key, text);
+                self.record_at(&key, text, ctx.sender_openid(), ctx.created_at());
             }
         }
         Handled::Next
@@ -546,25 +535,28 @@ mod tests {
     }
 
     #[test]
-    fn command_invocations_are_excluded_from_corpus() {
-        let p = WordCloudPlugin::new();
-        p.set_commands(vec!["词云".into(), "骰子".into()]);
-        p.record("group:G", "词云");
-        p.record("group:G", "骰子 3d6");
-        p.record("group:G", "群里的大家早上好");
-        let words: Vec<String> = p.collect_memory("group:G").into_iter().map(|w| w.text).collect();
-        assert!(!words.contains(&"词云".to_string()), "命令调用不该进语料: {words:?}");
-        assert!(!words.contains(&"骰子".to_string()), "命令调用不该进语料: {words:?}");
-        assert!(words.contains(&"大家".to_string()), "正常聊天要保留: {words:?}");
-    }
-
-    #[test]
     fn history_is_bounded() {
         let p = WordCloudPlugin::with_limit(3);
         for i in 0..10 {
             p.record("k", &format!("消息{i}"));
         }
         assert_eq!(p.sample_count("k"), 3);
+    }
+
+    #[test]
+    fn memory_fallback_respects_sender_and_day_even_after_read_failure() {
+        let p = WordCloudPlugin::new();
+        let today = Window::Today.since(1_800_000_000, SHANGHAI_OFFSET);
+        p.record_at("G", "昨天", Some("甲"), today - 1);
+        p.record_at("G", "零点", Some("甲"), today);
+        p.record_at("G", "别人", Some("乙"), today + 1);
+        p.record_at("G", "匿名", None, today + 1);
+        p.record_at("G2", "另一个群", Some("甲"), today + 1);
+        for stored in [None, Some(Err(anyhow::anyhow!("模拟读库失败")))] {
+            assert_eq!(p.select_texts("G", Some("甲"), today, stored), ["零点"]);
+        }
+        assert_eq!(p.select_texts("G", None, today, None), ["零点", "别人", "匿名"]);
+        assert!(p.select_texts("G", Some("甲"), today, Some(Ok(vec![]))).is_empty());
     }
 
     #[test]

@@ -8,8 +8,7 @@
 //! 服务栈的装配在 `qqbot::assembly`（lib target）：产品与 e2e 走同一条路，
 //! 这里只剩 CLI、日志、网关与事件主循环。
 
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use qqbot_api::ApiClient;
@@ -17,34 +16,47 @@ use qqbot_gateway::{spawn_gateway, GatewayConfig};
 use qqbot_render::{build_wordcloud_svg, Card, RenderConfig, RenderService, WordItem};
 use tracing_subscriber::EnvFilter;
 
-use qqbot::{assemble, App, Config};
+use qqbot::{assemble, Config};
+
+mod runtime;
 
 /// 高并发场景下 mimalloc 明显优于系统分配器。
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[derive(Debug, PartialEq, Eq)]
+enum Mode { Run, Check, SelfTest, Help }
+
+// 解析时不读配置、不建连接，拼错参数时绝不能意外启动第二个在线实例。
+fn parse_mode(mut args: impl Iterator<Item = String>) -> Result<Mode> {
+    let mode = args.next();
+    if args.next().is_some() {
+        anyhow::bail!("参数过多，用法: qqbot [run|check|self-test|help]");
+    }
+    match mode.as_deref().unwrap_or("run") {
+        "run" => Ok(Mode::Run),
+        "check" | "--check" => Ok(Mode::Check),
+        "self-test" | "--self-test" => Ok(Mode::SelfTest),
+        "help" | "--help" | "-h" => Ok(Mode::Help),
+        _ => anyhow::bail!("未知模式，用法: qqbot [run|check|self-test|help]"),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mode = std::env::args().nth(1).unwrap_or_else(|| "run".to_string());
-
-    match mode.as_str() {
+    match parse_mode(std::env::args().skip(1))? {
         // 离线自检**不读配置**：没有 config.toml、没有任何凭据也必须能跑。
-        "self-test" | "--self-test" => {
+        Mode::SelfTest => {
             init_tracing("self-test", "debug");
             self_test().await
         }
-        "help" | "--help" | "-h" => {
-            println!("用法: qqbot [run|check|self-test]");
+        Mode::Help => {
+            println!("用法: qqbot [run|check|self-test|help]");
             Ok(())
         }
         // 其余两种模式都要先读配置，见 `boot()`。
-        "check" | "--check" => check(boot()?).await,
-        other => {
-            if other != "run" {
-                eprintln!("未知模式 {other:?}，回退到 run");
-            }
-            run(boot()?).await
-        }
+        Mode::Check => check(boot()?).await,
+        Mode::Run => run(boot()?).await,
     }
 }
 
@@ -287,24 +299,17 @@ async fn check(cfg: Config) -> Result<()> {
 async fn run(cfg: Config) -> Result<()> {
     // 装配（含存储降级、资源库、`spawn_sweeper`）全在 `assemble` 里 ——
     // 产品与 e2e 走同一条路，这里只剩网关与事件循环。
-    // services / store / resources 由 dispatcher 持有，这里只多要一个 api：
-    // 网关用它（与 Services 内部是同一个 client，克隆共享 token 缓存）。
-    let App {
-        dispatcher,
-        route_count,
-        api,
-        ..
-    } = assemble(&cfg).await?;
+    let app = assemble(&cfg).await?;
 
     tracing::info!(
         app_id = %cfg.app_id,
-        routes = route_count,
+        routes = app.route_count,
         session_shards = cfg.session_shards,
         "启动中"
     );
 
     let gateway = spawn_gateway(
-        api,
+        app.api.clone(),
         GatewayConfig {
             intents: cfg.intents,
             shards: cfg.shards,
@@ -315,49 +320,23 @@ async fn run(cfg: Config) -> Result<()> {
     .await
     .context("建立网关连接失败")?;
 
-    let mut gateway = gateway;
-    tracing::info!(shards = gateway.shard_count(), "网关已连接，开始接收事件");
+    tracing::info!(shards = gateway.shard_count(), "网关分片已启动，开始接收事件");
+    runtime::serve(app, gateway, cfg.dispatch_concurrency, cfg.event_buffer).await
+}
 
-    // ⚠️ 事件处理必须**派生**出去，不能在 select 分支里直接 await：
-    // 否则主循环要等 handle() 完全返回才去 poll gateway.recv()，
-    // dispatch 里的 Semaphore(concurrency) 永远只能拿到 1 个许可，
-    // 一条慢命令（如词云）会阻塞所有消息处理，还会把网关事件挤到丢弃。
-    let mut inflight = tokio::task::JoinSet::new();
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("收到退出信号");
-                break;
-            }
-            event = gateway.recv() => {
-                match event {
-                    Some(event) => {
-                        let dispatcher = Arc::clone(&dispatcher);
-                        inflight.spawn(async move { dispatcher.handle(event).await });
-                    }
-                    None => {
-                        tracing::warn!("事件通道已关闭");
-                        break;
-                    }
-                }
-            }
-            // 回收已完成的任务，避免 JoinSet 无界增长。
-            Some(_) = inflight.join_next(), if !inflight.is_empty() => {}
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_arguments_cannot_start_the_bot() {
+        let parse = |s: &str| parse_mode(s.split_whitespace().map(str::to_string));
+        assert_eq!(parse("").unwrap(), Mode::Run);
+        assert_eq!(parse("run").unwrap(), Mode::Run);
+        assert_eq!(parse("--check").unwrap(), Mode::Check);
+        assert_eq!(parse("self-test").unwrap(), Mode::SelfTest);
+        assert_eq!(parse("-h").unwrap(), Mode::Help);
+        assert!(parse("unknown").is_err());
+        assert!(parse("run extra").is_err());
     }
-
-    // 给在途事件一个收尾窗口；超时则强制取消，不为了几个慢插件卡住退出。
-    if tokio::time::timeout(Duration::from_secs(10), async {
-        while inflight.join_next().await.is_some() {}
-    })
-    .await
-    .is_err()
-    {
-        tracing::warn!(inflight = inflight.len(), "在途事件未在 10s 内处理完，强制退出");
-        inflight.shutdown().await;
-    }
-
-    gateway.shutdown().await;
-    tracing::info!("已退出");
-    Ok(())
 }

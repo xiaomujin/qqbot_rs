@@ -221,6 +221,9 @@ async fn handle_conn(mut stream: tokio::net::TcpStream, inner: Arc<MockInner>, a
 }
 
 fn route(method: &str, path: &str, addr: SocketAddr, inner: &MockInner) -> (&'static str, String) {
+    if method == "PUT" && path.starts_with("/interactions/") {
+        return ("200 OK", "{}".to_string());
+    }
     if path.contains("getAppAccessToken") {
         return ("200 OK", json!({"access_token": "MOCK_TOKEN", "expires_in": "7200"}).to_string());
     }
@@ -901,6 +904,20 @@ async fn help_lists_registered_routes() {
         "骰子别名应合并成一行可读文案: {content}"
     );
     assert!(!content.contains("^[."), "正则不该出现在用户看到的指令表里: {content}");
+    assert!(content.contains("ba <名称>") && content.contains("boss刷新率"));
+    assert!(!content.contains("(?i)"));
+}
+
+#[tokio::test]
+async fn interaction_ack_is_unique_and_uses_the_ingress_deadline() {
+    let mock = MockServer::start().await;
+    let d = build_stack(&mock).await;
+    let current = event("INTERACTION_CREATE", r#"{"id":"I1","group_openid":"G1"}"#);
+    tokio::join!(d.handle(current.clone()), d.handle(current));
+    assert_eq!(mock.all(|h| h.path == "/interactions/I1").len(), 1);
+    let stale = event("INTERACTION_CREATE", r#"{"id":"I2","group_openid":"G1"}"#);
+    d.handle_received(std::time::Instant::now() - Duration::from_secs(4), stale).await;
+    assert!(mock.all(|h| h.path == "/interactions/I2").is_empty());
 }
 
 #[tokio::test]
@@ -1148,6 +1165,38 @@ async fn resource_keywords_respect_scope_and_fall_through() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 用真实路由表验证词云与收录能识别前缀、正则和隐藏命令，不把闲聊当命令。
+#[tokio::test]
+async fn registered_commands_are_excluded_from_corpus_and_resource_names() {
+    let mock = MockServer::start().await;
+    let dir = resource_dir("command-index");
+    let app = build_resource_app(&mock, &dir).await;
+    let store = app.store.as_ref().unwrap();
+    // 只留一个词，确保走样本不足提示，以实际样本条数验证过滤。
+    for (n, text) in ["词云", "骰子 3d6", "跳蚤m4a1", ".r 100", "BA 名字", "三角洲一图流", "大家"].iter().enumerate() {
+        store.record(qqbot_store::NewMessage {
+            id: format!("seed_{n}"), target_id: "G".into(), scope: Scope::Group,
+            sender_id: None, sender_name: None, event_name: "GROUP_MESSAGE_CREATE".into(),
+            content: text.to_string(), raw: None, created_at: qqbot_store::now_unix(),
+        });
+    }
+    store.flush().await.unwrap();
+    feed(&app.dispatcher, "GROUP_MESSAGE_CREATE",
+        r#"{"id":"cloud","author":{"member_openid":"U"},"content":"词云","group_openid":"G"}"#).await;
+    let cloud = last_message(&mock, "G");
+    assert!(cloud["markdown"]["content"].as_str().unwrap_or_default().contains("已收集 1 条"), "{cloud}");
+    feed(&app.dispatcher, "GROUP_MESSAGE_CREATE",
+        r#"{"id":"reserve","author":{"member_openid":"U","member_role":"admin"},"content":"收录 跳蚤m4a1","group_openid":"G"}"#).await;
+    let result = last_message(&mock, "G");
+    assert!(result["markdown"]["content"].as_str().unwrap().contains("保留命令名"));
+    feed(&app.dispatcher, "GROUP_MESSAGE_CREATE",
+        r#"{"id":"alias","author":{"member_openid":"U","member_role":"admin"},"content":"收录 海关地图","group_openid":"G"}"#).await;
+    let result = last_message(&mock, "G");
+    assert!(result["markdown"]["content"].as_str().unwrap().contains("保留命令名"));
+    drop(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// 收录命令的四种附件来源：本条消息自带、被引用的那条、两者都有（本条优先）、都没有（给提示）。
 #[tokio::test]
 async fn collect_picks_the_attachment_to_store() {
@@ -1261,11 +1310,11 @@ async fn system_collect_is_controller_only_and_then_triggers() {
         "非控制者不该写进库: {entries:?}"
     );
 
-    // 控制者收录：用户手上就是这样一个文件，路径由他提供。
+    // 避开内置命令「海关地图」，确保下面真正触发了收录的素材，而非地图插件。
     let img = dir.join("Customs.jpg");
     std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake-map").expect("写素材");
     let cmd = format!(
-        "{{\"id\":\"IN_C1\",\"author\":{{\"member_openid\":\"{}\"}},\"content\":\"系统收录 海关地图 {}\",\"group_openid\":\"GCOL\"}}",
+        "{{\"id\":\"IN_C1\",\"author\":{{\"member_openid\":\"{}\"}},\"content\":\"系统收录 自定义海关图 {}\",\"group_openid\":\"GCOL\"}}",
         qqbot_store::DEFAULT_SYSTEM_CONTROLLER,
         // Windows 路径里的反斜杠是非法 JSON 转义（`\U`），必须转义后再塞进消息体。
         img.display().to_string().replace('\\', "\\\\")
@@ -1284,15 +1333,15 @@ async fn system_collect_is_controller_only_and_then_triggers() {
     // 库里真的有了，而且关键词是整串。
     let entries = store.keywords().await.expect("读关键词");
     assert!(
-        entries.iter().any(|e| e.keyword == "海关地图"),
-        "应当收录为关键词「海关地图」: {entries:?}"
+        entries.iter().any(|e| e.keyword == "自定义海关图"),
+        "应当收录为关键词「自定义海关图」: {entries:?}"
     );
 
     // 现在发这个关键词，应当把图发出来。
     feed(
         &dispatcher,
         "GROUP_MESSAGE_CREATE",
-        r#"{"id":"IN_C2","author":{"member_openid":"U1"},"content":"海关地图","group_openid":"GCOL"}"#,
+        r#"{"id":"IN_C2","author":{"member_openid":"U1"},"content":"自定义海关图","group_openid":"GCOL"}"#,
     )
     .await;
 

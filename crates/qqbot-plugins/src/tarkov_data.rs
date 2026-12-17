@@ -6,9 +6,9 @@
 //! 于是「子弹是新的、物品是旧的」这种半新半旧状态是常态，而带宽付了三份。
 //!
 //! 现在只有这一条刷新链路：7 个 URL 并发下载 → 解析 → 写 ammo / tarkov_item /
-//! tarkov_task*（9 张表）。
+//! tarkov_task*（共 10 张表）。
 //!
-//! 三个触发点都走 [`TarkovData::refresh`]：
+//! 三个触发点都在同一把锁内判断是否需要刷新：
 //!
 //! 1. **每小时自动**（[`TarkovData::spawn_hourly`]，由 `register` 在启用时拉起）；
 //! 2. **启动回填**：距上次成功刷新已超过周期（或表刚被 `ensure_tarkov_tables`
@@ -24,10 +24,8 @@
 //!   整批放弃。代价是上游语言包一抖，查询就停更 —— 现在改为**降级**：
 //!   名字依次退回「中文 → 英文名 → slug」，覆盖率只进日志与指标。
 //!
-//! 写库是三张表各自的整表替换（每个方法自带事务）。三个事务之间**不是**一个
-//! 大事务：混在一起的代价是任何一张表写失败都要回滚另外两张，而回滚后的状态
-//! 与「刷新前」并无区别 —— 既然下一次刷新会全覆盖，就不值得为原子性引入
-//! 一个跨表事务（它还会长时间占住写锁，挡住消息入库）。
+//! 下载和解析在写事务外完成。弹药、物品、任务及成功时间由存储层在同一个事务内
+//! 发布，防止写到一半失败时，详情卡片使用了不同版本的价格与弹道。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,6 +34,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use qqbot_core::{Ctx, Handled, Handler};
 use qqbot_store::{REFRESH_SETTING_KEY, ResourceStore, TarkovItem, now_unix};
+pub use qqbot_store::TarkovCounts as Counts;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
@@ -48,6 +47,9 @@ use crate::timewin::{SHANGHAI_OFFSET, format_datetime};
 /// 不用「等满一个周期」：网络抖动是五分钟级别的事，等一小时等于放弃这一小时
 /// 的价格新鲜度；也不能立刻重试 —— 每小时 21 MB，热循环会把上游和我们自己都打趴。
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(600);
+
+/// 手动请求失败后短暂复用错误，避免上游异常时每个等待者再下载一遍。
+const FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// 刷新用的配置。
 ///
@@ -110,12 +112,16 @@ impl RefreshReport {
     }
 }
 
-/// 三张表的当前行数。
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Counts {
-    pub items: i64,
-    pub ammo: i64,
-    pub tasks: i64,
+/// 只保留最近一轮结果，不保留七个端点的原文。
+struct Attempt {
+    finished: Instant,
+    result: Result<RefreshReport, String>,
+}
+
+#[derive(Debug)]
+enum RefreshOutcome {
+    Updated(RefreshReport),
+    Fresh { counts: Counts, age_secs: i64 },
 }
 
 /// 塔科夫数据句柄：刷新逻辑 + 并发闸 + 定时器。
@@ -126,13 +132,13 @@ pub struct Counts {
 pub struct TarkovData {
     config: TarkovDataConfig,
     http: reqwest::Client,
-    lock: Arc<Mutex<()>>,
+    last_attempt: Arc<Mutex<Option<Attempt>>>,
 }
 
 impl TarkovData {
     /// `http` 应当是用 [`crate::http::build_bulk_client`] 建的（300s 超时）。
     pub fn new(config: TarkovDataConfig, http: reqwest::Client) -> Self {
-        Self { config, http, lock: Arc::new(Mutex::new(())) }
+        Self { config, http, last_attempt: Arc::new(Mutex::new(None)) }
     }
 
     /// 资源库句柄。
@@ -143,7 +149,7 @@ impl TarkovData {
     /// 自动刷新周期。`refresh_hours == 0` 时为 `None`。
     pub fn interval(&self) -> Option<Duration> {
         (self.config.refresh_hours > 0)
-            .then(|| Duration::from_secs(self.config.refresh_hours * 3600))
+            .then(|| Duration::from_secs(self.config.refresh_hours.saturating_mul(3600)))
     }
 
     /// 上一次**成功**刷新的时刻（unix 秒）。
@@ -164,28 +170,55 @@ impl TarkovData {
         let Some(store) = self.config.store.as_ref() else {
             return Counts::default();
         };
-        Counts {
-            items: store.item_count().await.unwrap_or(0),
-            ammo: store.ammo_count().await.unwrap_or(0),
-            tasks: store.task_count().await.unwrap_or(0),
-        }
+        store.tarkov_counts().await.unwrap_or_default()
     }
 
-    /// 立刻刷新一次。**带锁**：同一时刻只会有一次刷新在跑，后来者等它。
+    // 判断新鲜度必须在拿到锁之后：定时器睡眠期间也可能有人手动刷新成功。
+    async fn refresh_if_due(&self) -> anyhow::Result<RefreshOutcome> {
+        let Some(interval) = self.interval() else {
+            // 关闭定时器时仍允许手动请求，不能因上次成功时间较近而跳过。
+            return self.refresh().await.map(RefreshOutcome::Updated);
+        };
+        let requested = Instant::now();
+        let mut last = self.last_attempt.lock().await;
+        if let Some(stamp) = self.last_success().await {
+            let age_secs = now_unix().saturating_sub(stamp).max(0);
+            if (age_secs as u64) < interval.as_secs() {
+                return Ok(RefreshOutcome::Fresh { counts: self.counts().await, age_secs });
+            }
+        }
+        self.refresh_locked(&mut last, requested).await.map(RefreshOutcome::Updated)
+    }
+
+    /// 显式刷新，跳过周期判断。并发请求共享同一轮结果，失败后短暂退避。
     ///
     /// # Errors
     ///
     /// 未启用存储、任一端点下载/解析失败、写库失败。
     pub async fn refresh(&self) -> anyhow::Result<RefreshReport> {
-        let Some(store) = self.config.store.clone() else {
+        let requested = Instant::now();
+        let mut last = self.last_attempt.lock().await;
+        self.refresh_locked(&mut last, requested).await
+    }
+
+    async fn refresh_locked(
+        &self,
+        last: &mut Option<Attempt>,
+        requested: Instant,
+    ) -> anyhow::Result<RefreshReport> {
+        let Some(store) = self.store() else {
             anyhow::bail!("未启用持久化，塔科夫数据无法刷新");
         };
-        // 锁跨越 await：并发触发时只有第一个真的下载。
-        let _guard = self.lock.lock().await;
+        if let Some(prior) = last
+            && (prior.finished >= requested
+                || (prior.result.is_err() && prior.finished.elapsed() < FAILURE_COOLDOWN))
+        {
+            return prior.result.clone().map_err(anyhow::Error::msg);
+        }
         let started = Instant::now();
-        let result = self.refresh_inner(&store).await;
+        let result = self.refresh_inner(store).await;
         let elapsed = started.elapsed();
-        match result {
+        let outcome = match result {
             Ok(mut report) => {
                 report.elapsed = elapsed;
                 metrics::counter!("qqbot_tarkov_refresh_total", "result" => "ok").increment(1);
@@ -206,11 +239,16 @@ impl TarkovData {
                 tracing::warn!(error = %err, "塔科夫数据刷新失败，保留旧数据");
                 Err(err)
             }
-        }
+        };
+        *last = Some(Attempt {
+            finished: Instant::now(),
+            result: outcome.as_ref().cloned().map_err(ToString::to_string),
+        });
+        outcome
     }
 
-    /// 下载 → 解析 → 写库。**不**加锁、**不**打指标，只由 [`Self::refresh`] 调用。
-    async fn refresh_inner(&self, store: &Arc<ResourceStore>) -> anyhow::Result<RefreshReport> {
+    /// 下载 → 解析 → 写库。由调用方加锁并统计指标。
+    async fn refresh_inner(&self, store: &ResourceStore) -> anyhow::Result<RefreshReport> {
         let fetched = self.fetch_all().await?;
 
         // 语言包失败**不再是致命错误**：名字退回 slug 也照样能用，
@@ -241,26 +279,8 @@ impl TarkovData {
         let (tasks, coverage) =
             parse_tasks(&fetched.tasks, &fetched.traders, &packs).map_err(anyhow::Error::msg)?;
 
-        // 三条「解析出 0 条」都说明上游换了形状 —— 那才是真正的灾难，
-        // 写进去等于把好数据换成空表。
-        if items.is_empty() {
-            anyhow::bail!("物品数据解析出 0 件，上游格式可能变了");
-        }
-        if ammo.is_empty() {
-            anyhow::bail!("弹药数据解析出 0 条，上游格式可能变了");
-        }
-        if tasks.is_empty() {
-            anyhow::bail!("任务数据解析出 0 条，上游格式可能变了");
-        }
-
-        // 到这一步才开始写。三个整表替换各自成事务（理由见模块文档）。
-        store.replace_ammo(ammo).await?;
-        store.replace_items(items).await?;
-        store.replace_tasks(tasks).await?;
-        // 三张表都写成功了才记「刚刷过」—— 半截成功不该被当成有效刷新。
-        store.set_setting(REFRESH_SETTING_KEY, &now_unix().to_string()).await?;
-
-        let counts = self.counts().await;
+        // 存储层先拒绝空数据，再将整组数据与成功时间一起提交。
+        let counts = store.publish_tarkov(ammo, items, tasks).await?;
         Ok(RefreshReport {
             items: usize::try_from(counts.items).unwrap_or(0),
             ammo: usize::try_from(counts.ammo).unwrap_or(0),
@@ -329,7 +349,7 @@ impl TarkovData {
                 if !wait.is_zero() {
                     tokio::time::sleep(wait).await;
                 }
-                if this.refresh().await.is_err() {
+                if this.refresh_if_due().await.is_err() {
                     // 失败后按固定间隔重试，而不是立刻 —— 理由见 RETRY_AFTER_FAILURE。
                     tokio::time::sleep(RETRY_AFTER_FAILURE).await;
                 }
@@ -347,7 +367,7 @@ impl TarkovData {
             // 从未成功过（新库、刚重建表）→ 立刻刷。
             None => Duration::ZERO,
             Some(last) => {
-                let elapsed = now_unix().saturating_sub(last);
+                let elapsed = now_unix().saturating_sub(last).max(0);
                 if elapsed >= secs {
                     Duration::ZERO
                 } else {
@@ -625,12 +645,8 @@ impl Handler for TarkovUpdatePlugin {
             return Handled::Consumed;
         }
 
-        // 刚刷过就不下载：21 MB 不该被连点两下触发两遍。
-        if let (Some(last), Some(interval)) = (self.data.last_success().await, self.data.interval()) {
-            let interval = i64::try_from(interval.as_secs()).unwrap_or(i64::MAX);
-            let age = now_unix().saturating_sub(last);
-            if age < interval {
-                let counts = self.data.counts().await;
+        match self.data.refresh_if_due().await {
+            Ok(RefreshOutcome::Fresh { counts, age_secs }) => {
                 let _ = ctx
                     .reply
                     .markdown(format!(
@@ -638,15 +654,11 @@ impl Handler for TarkovUpdatePlugin {
                         counts.items,
                         counts.ammo,
                         counts.tasks,
-                        age / 60,
+                        age_secs / 60,
                     ))
                     .await;
-                return Handled::Consumed;
             }
-        }
-
-        match self.data.refresh().await {
-            Ok(report) => {
+            Ok(RefreshOutcome::Updated(report)) => {
                 if let Err(err) = ctx.reply.markdown(report.summary(now_unix())).await {
                     tracing::warn!(error = %err, "刷新回执发送失败");
                 }
@@ -685,6 +697,8 @@ pub async fn is_system_controller(ctx: &Ctx, store: &ResourceStore) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     const ITEMS: &str = r#"{"data":{"items":{"i1":{"normalizedName":"colt-m4a1-556x45-assault-rifle","basePrice":18397,"lastLowPrice":23932,"avg24hPrice":53707,"low24hPrice":20000,"high24hPrice":185000,"changeLast48h":215,"changeLast48hPercent":0.4,"lastOfferCount":20,"minLevelForFlea":25,"width":1,"height":2,"weight":3.4,"iconLink":"https://a/i1-icon.webp","gridImageLink":"https://a/i1-grid.webp","wikiLink":"https://wiki/m4","link":"https://tarkov.dev/item/m4","lastScan":"2026-11-13T02:48:02.000Z","sellToTrader":[{"trader":"t1","price":7358,"priceRUB":7358},{"trader":"t2","price":54,"priceRUB":6622}]},"i2":{"normalizedName":"slick-body-armor","basePrice":100000,"lastLowPrice":null,"avg24hPrice":null},"i3":{"normalizedName":"","basePrice":1}}}}"#;
 
@@ -695,6 +709,98 @@ mod tests {
         p.insert("i1 Name".to_string(), "柯尔特 M4A1".to_string());
         p.insert("t1 Nickname".to_string(), "Prapor".to_string());
         p
+    }
+
+    struct MockSource {
+        calls: [AtomicUsize; 7],
+        fail: AtomicBool,
+    }
+
+    impl MockSource {
+        fn assert_rounds(&self, rounds: usize) {
+            for (i, count) in self.calls.iter().enumerate() {
+                assert_eq!(count.load(Ordering::Relaxed), rounds, "端点 {i} 请求次数");
+            }
+        }
+    }
+
+    async fn mock_data(refresh_hours: u64) -> (TarkovData, Arc<MockSource>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let source = Arc::new(MockSource { calls: Default::default(), fail: AtomicBool::new(false) });
+        let server = source.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut socket = BufReader::new(stream);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                let path = line.split_whitespace().nth(1).unwrap();
+                let index: usize = path.trim_start_matches('/').parse().unwrap();
+                server.calls[index].fetch_add(1, Ordering::Relaxed);
+                loop {
+                    line.clear();
+                    if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" { break; }
+                }
+                let body = match index {
+                    0 if server.fail.load(Ordering::Relaxed) => r#"{"data":null}"#,
+                    0 => r#"{"data":{"items":{"a":{"normalizedName":"bp","properties":{"propertiesType":"ItemPropertiesAmmo"}}}}}"#,
+                    2 => TRADERS,
+                    4 => r#"{"data":{"tasks":{"k":{"normalizedName":"test","trader":"t1"}}}}"#,
+                    _ => r#"{"data":{}}"#,
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let cfg = TarkovDataConfig {
+            items_url: format!("http://{addr}/0"),
+            items_zh_url: format!("http://{addr}/1"),
+            traders_url: format!("http://{addr}/2"),
+            traders_zh_url: format!("http://{addr}/3"),
+            tasks_url: format!("http://{addr}/4"),
+            tasks_zh_url: format!("http://{addr}/5"),
+            maps_zh_url: format!("http://{addr}/6"),
+            refresh_hours,
+            store: Some(Arc::new(qqbot_store::open_resource_store(":memory:".into()).await.unwrap())),
+        };
+        (TarkovData::new(cfg, crate::http::build_client().unwrap()), source)
+    }
+
+    #[tokio::test]
+    async fn simultaneous_refreshes_recheck_freshness_under_lock() {
+        let (data, source) = mock_data(1).await;
+        let manual = data.clone();
+        let (timer_result, manual_result) = tokio::join!(biased; data.refresh_if_due(), manual.refresh_if_due());
+        assert!(matches!(timer_result.unwrap(), RefreshOutcome::Updated(_)));
+        let RefreshOutcome::Fresh { counts, .. } = manual_result.unwrap() else {
+            panic!("等待锁的调用应看到刚发布的新版本")
+        };
+        assert_eq!(counts, Counts { ammo: 1, items: 1, tasks: 1 });
+        source.assert_rounds(1);
+    }
+
+    #[tokio::test]
+    async fn manual_refresh_with_timer_off_shares_failures_and_can_retry() {
+        let (data, source) = mock_data(0).await;
+        assert!(data.spawn_hourly().is_none());
+        source.fail.store(true, Ordering::Relaxed);
+        let (a, b) = tokio::join!(data.refresh_if_due(), data.refresh_if_due());
+        assert_eq!(a.unwrap_err().to_string(), b.unwrap_err().to_string());
+        assert!(data.last_success().await.is_none());
+        source.fail.store(false, Ordering::Relaxed);
+        assert!(data.refresh_if_due().await.is_err(), "退避期间应复用错误");
+        source.assert_rounds(1);
+        // 直接把上次失败移到退避窗口之外，不靠真实等待来验证恢复。
+        data.last_attempt.lock().await.as_mut().unwrap().finished -= FAILURE_COOLDOWN;
+        let (a, b) = tokio::join!(data.refresh_if_due(), data.refresh_if_due());
+        assert!(matches!(a.unwrap(), RefreshOutcome::Updated(_)));
+        assert!(matches!(b.unwrap(), RefreshOutcome::Updated(_)));
+        assert!(data.last_success().await.is_some());
+        source.assert_rounds(2);
+        data.refresh_if_due().await.unwrap();
+        source.assert_rounds(3);
     }
 
     #[test]

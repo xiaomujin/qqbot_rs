@@ -189,6 +189,19 @@ pub struct RouteInfo {
     pub hidden: bool,
 }
 
+/// 注册完成后的命令快照。不持有处理器，避免经插件引用整个路由表。
+/// 隐藏的精确别名仍是命令，通配监听器不参与语料过滤和资源冲突判断。
+#[derive(Default, Clone)]
+pub struct CommandIndex(Arc<[(Scope, Matcher)]>);
+
+impl CommandIndex {
+    /// 与消息路由共用匹配语义。展示文字不参与判断。
+    pub fn matches(&self, is_group: bool, text: &str) -> bool {
+        let text = text.trim();
+        self.0.iter().any(|(scope, matcher)| scope.accepts(is_group) && matcher.matches(text))
+    }
+}
+
 /// 显式路由表 + 责任链。
 ///
 /// 选择显式路由表而非过程宏注解，理由：
@@ -269,7 +282,7 @@ impl Router {
 
     /// 注册 `Scope::Any` 规则，并指定帮助里的展示文案。
     ///
-    /// 给「matcher 不可读」的路由用 —— 目前只有正则前缀（`.r`）。
+    /// 正则及前缀路由通过它提供用户可读的用法。
     pub fn on_any_displayed<H: Handler>(
         &mut self,
         matcher: Matcher,
@@ -287,6 +300,14 @@ impl Router {
             hidden: false,
         });
         self
+    }
+
+    /// 提取当前命令集，保留类型和作用域。
+    pub fn command_index(&self) -> CommandIndex {
+        CommandIndex(self.rules.iter()
+            .filter(|r| !matches!(r.matcher, Matcher::Any))
+            .map(|r| (r.scope, r.matcher.clone()))
+            .collect())
     }
 
     pub fn routes(&self) -> Vec<RouteInfo> {
@@ -397,8 +418,24 @@ mod tests {
         r.on_any_displayed(Matcher::Regex(Regex::new(r"^[.。][rR]").unwrap()), ".r 数字", noop("骰子"));
 
         let info = r.routes();
-        assert_eq!(info[0].matcher, "/^[.。][rR]/", "原始 matcher 仍要保留（命令表推导依赖它）");
+        assert_eq!(info[0].matcher, "/^[.。][rR]/", "排障时仍可读取原始 matcher");
         assert_eq!(info[0].display.as_deref(), Some(".r 数字"));
+    }
+
+    #[test]
+    fn command_index_uses_matchers_and_scope_including_hidden_aliases() {
+        let mut r = Router::new();
+        r.on_group(Matcher::Prefix("跳蚤".into()), noop("市场"));
+        r.on_listener(Matcher::Exact("隐藏别名".into()), noop("别名"));
+        r.on_listener(Matcher::Any, noop("监听"));
+        r.on_any_displayed(Matcher::Regex(Regex::new(r"^\.r\s+\d+$").unwrap()), ".r 数字", noop("骰子"));
+        let commands = r.command_index();
+        assert!(commands.matches(true, "跳蚤m4a1"));
+        assert!(!commands.matches(false, "跳蚤m4a1"));
+        assert!(commands.matches(true, "隐藏别名"));
+        assert!(!commands.matches(true, "隐藏别名 只是聊天"));
+        assert!(commands.matches(true, ".r 100"));
+        assert!(!commands.matches(true, ".r 数字"));
     }
 
     /// 路由表按「优先级 → 注册顺序」排序，并够拼出命令表（名称 / matcher / 作用域文案）。

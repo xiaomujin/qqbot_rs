@@ -292,8 +292,7 @@ async fn sweeper_task_runs_and_purges_expired_rows() {
 #[tokio::test]
 async fn flush_reports_a_failed_batch_instead_of_claiming_success() {
     let path = temp_db();
-    // 故意把间隔拉长：让写线程**只**在屏障到来时提交，否则它可能抢先把这批刷掉，
-    // 屏障看到的缓冲区就是空的（那时无错可报，测试会偶发失败）。
+    // 拉长间隔，专门覆盖由屏障触发提交的分支。满批和定时提交另测。
     let store = MessageStore::open(StoreConfig {
         flush_interval: Duration::from_secs(30),
         ..cfg(path.clone())
@@ -315,6 +314,52 @@ async fn flush_reports_a_failed_batch_instead_of_claiming_success() {
     assert_eq!(stats.failed_rows, 1, "失败的行数要单独计数: {stats:?}");
     assert_eq!(stats.written, 0, "{stats:?}");
     assert_eq!(stats.dropped, 0, "SQL 失败不是「未入队」: {stats:?}");
+}
+
+/// 满批自动提交失败后，即使后来已成功写入，屏障仍要报告这段区间丢掉的记录。
+#[tokio::test]
+async fn flush_reports_failed_full_batches_even_after_recovery() {
+    let path = temp_db();
+    let store = MessageStore::open(StoreConfig { flush_batch: 1, ..cfg(path.clone()) }).unwrap();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch("CREATE TRIGGER fail_bad BEFORE INSERT ON messages WHEN NEW.id LIKE 'bad%'
+                        BEGIN SELECT RAISE(ABORT, 'batch failed'); END;").unwrap();
+    for id in ["bad1", "bad2", "good"] {
+        store.record(msg(id, Scope::Group, "G", id, 1000));
+    }
+    let err = store.flush().await.expect_err("空缓冲仍须报告自动提交的失败");
+    assert!(err.to_string().contains("2 行") && err.to_string().contains("batch failed"), "{err:#}");
+    assert_eq!(store.write_counts(), (3, 1, 0, 2));
+    assert_eq!(store.count().await.unwrap(), 1);
+    store.flush().await.expect("确认过的故障不重复报告");
+    store.record(msg("bad3", Scope::Group, "G", "再次失败", 1001));
+    let err = store.flush().await.unwrap_err();
+    assert!(err.to_string().contains("1 行"), "{err:#}");
+}
+
+#[tokio::test]
+async fn flush_reports_failed_timed_commit_then_recovers() {
+    let path = temp_db();
+    let store = MessageStore::open(StoreConfig {
+        flush_interval: Duration::from_millis(10),
+        ..cfg(path.clone())
+    }).unwrap();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch("CREATE TRIGGER fail_timer BEFORE INSERT ON messages
+                        BEGIN SELECT RAISE(ABORT, 'timer failed'); END;").unwrap();
+    store.record(msg("M1", Scope::Group, "G", "定时提交", 1000));
+    // 轮询计数保证故障已由定时路径触发，不能提前用屏障改变提交时机。
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.stats().await.unwrap().failed_rows == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("定时提交未触发");
+    assert!(store.flush().await.unwrap_err().to_string().contains("timer failed"));
+    conn.execute_batch("DROP TRIGGER fail_timer").unwrap();
+    store.record(msg("M2", Scope::Group, "G", "恢复写入", 1001));
+    store.flush().await.unwrap();
+    let stats = store.stats().await.unwrap();
+    assert_eq!((stats.enqueued, stats.written, stats.failed_rows), (2, 1, 1));
 }
 
 /// 「我的词云」靠发送者过滤：同一会话里只取某个人说的话。

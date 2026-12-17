@@ -2,6 +2,7 @@
 name = "qqbot-gateway"
 description = "WebSocket 网关（GatewayActor）"
 version.workspace = true
+rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
 

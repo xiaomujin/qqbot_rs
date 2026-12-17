@@ -80,7 +80,7 @@ pub struct PluginsConfig {
 ///
 /// 帮助插件必须**最后**注册：它需要读取此前注册的全部路由来生成指令表。
 ///
-/// `store` 为 `None` 时词云只用内存语料（进程重启即清空）。
+/// `store` 为 `None` 时词云只用内存语料（进程重启即清空）。返回的刷新任务由装配层回收。
 ///
 /// # Errors
 ///
@@ -92,7 +92,7 @@ pub async fn register(
     router: &mut Router,
     store: Option<Arc<MessageStore>>,
     cfg: &PluginsConfig,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
     // 统一超时与连接池。即使当前没有插件用到也建一个：成本可忽略，
     // 而省掉了「以后新增网络插件时忘记加超时」这类问题。
     let http = http::build_client()?;
@@ -197,9 +197,6 @@ pub async fn register(
     router.on_any(Matcher::Command("塔科夫更新数据".into()), update.clone());
     router.on_any(Matcher::Command("tkf更新数据".into()), update.clone());
     // 每小时自动刷新。`refresh_hours = 0`（库默认 / 测试默认）时不起任务。
-    if tarkov_data.spawn_hourly().is_some() {
-        tracing::info!(hours = cfg.tarkov_data.refresh_hours, "塔科夫数据自动刷新已启用");
-    }
 
     // 塔科夫静态图（B9–B15）。只在配了目录时注册 ——
     // 没配就说明用户没放这批图，注册了也只会报「读取失败」。
@@ -253,8 +250,9 @@ pub async fn register(
     router.on_any(Matcher::Command("哔哩退订".into()), bili.clone());
 
     // `ba <名>`：正则路由，真正的判定在插件里（`parse_query`），两者保持一致。
-    router.on_any(
+    router.on_any_displayed(
         Matcher::Regex(regex::Regex::new(r"(?i)^ba\s+\S").expect("BA 图片正则字面量")),
+        "ba <名称>",
         ba::BaPlugin::new(cfg.ba.clone(), http.clone()),
     );
 
@@ -262,40 +260,30 @@ pub async fn register(
     router.on_any(Matcher::Exact("塔科夫时间".into()), tarkov.clone());
     // `服务器` / `服务器状态`，前缀 `塔科夫` / `tkf` 可选，共 6 种写法。
     // 用一条正则而不是 6 条路由：帮助里 6 个几乎同名的条目反而看不清。
-    router.on_any(
+    router.on_any_displayed(
         Matcher::Regex(
             regex::Regex::new(r"(?i)^(塔科夫|tkf)?服务器(状态)?$").expect("服务器状态正则字面量"),
         ),
+        "塔科夫服务器状态",
         tarkov.clone(),
     );
     // 源项目的正则是 `^(?i)boss(刷|概)`：前缀匹配、大小写不敏感。
     // 路由用正则，真正的判定在插件里（`is_boss_query`），两者保持一致。
-    router.on_any(
+    router.on_any_displayed(
         Matcher::Regex(regex::Regex::new(r"(?i)^\s*boss(刷|概)").expect("BOSS 刷新率正则字面量")),
+        "boss刷新率",
         tarkov.clone(),
     );
 
     let routes = router.routes();
     router.on_any(Matcher::Command("帮助".into()), HelpPlugin::new(routes));
 
-    // 回填命令表：词云需要它把「命令调用」从语料里剔除。
-    // Matcher::Command 的 describe() 就是命令名本身，因此可以直接推导，
-    // 不必在这里重复维护一份命令列表。
-    let commands: Vec<String> = router
-        .routes()
-        .into_iter()
-        .filter(|r| {
-            !r.matcher.is_empty()
-                && r.matcher != "*"
-                && !r.matcher.starts_with('/')
-                && !r.matcher.ends_with('*')
-        })
-        .map(|r| r.matcher)
-        .collect();
-    wordcloud.set_commands(commands);
-
     tracing::info!(count = router.len(), "插件已注册");
-    Ok(())
+    let refresh = tarkov_data.spawn_hourly();
+    if refresh.is_some() {
+        tracing::info!(hours = cfg.tarkov_data.refresh_hours, "塔科夫数据自动刷新已启用");
+    }
+    Ok(refresh)
 }
 
 /// 存活探测。

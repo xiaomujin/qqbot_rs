@@ -2,6 +2,7 @@
 name = "qqbot-media"
 description = "富媒体上传与 file_info 缓存"
 version.workspace = true
+rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
 

@@ -2,6 +2,7 @@
 name = "qqbot-render"
 description = "SVG→PNG 渲染子系统（resvg）"
 version.workspace = true
+rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
 
@@ -9,12 +10,11 @@ license.workspace = true
 metrics = { workspace = true }
 minijinja = { workspace = true }
 moka = { workspace = true }
-qqbot-api = { workspace = true }
 resvg = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "time"] }
 tracing = { workspace = true }
 usvg = { workspace = true }
 

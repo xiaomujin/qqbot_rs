@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context, Result};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use crate::model::now_unix;
 
@@ -36,6 +36,23 @@ pub const SYSTEM_OWNER: &str = "";
 /// 放在 `settings` 而不是 `meta`：它是运维可见的运行状态，与系统控制者名单同类；
 /// `meta` 只放结构性的版本号。
 pub const REFRESH_SETTING_KEY: &str = "tarkov_refreshed_at";
+
+/// 同一份塔科夫快照的三类数据行数。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TarkovCounts {
+    pub items: i64,
+    pub ammo: i64,
+    pub tasks: i64,
+}
+
+fn snapshot_counts(conn: &Connection) -> Result<TarkovCounts> {
+    Ok(conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM tarkov_item), (SELECT COUNT(*) FROM ammo), \
+                (SELECT COUNT(*) FROM tarkov_task)",
+        [],
+        |r| Ok(TarkovCounts { items: r.get(0)?, ammo: r.get(1)?, tasks: r.get(2)? }),
+    )?)
+}
 
 /// 资源作用域。
 ///
@@ -741,54 +758,70 @@ impl ResourceStore {
         .await
     }
 
+    /// 整组发布塔科夫数据和成功时间。下载和解析全部完成后才进入这个事务，
+    /// 任一表（包括任务子表与时间戳）失败时，所有读者继续看到上一次完整快照。
+    pub async fn publish_tarkov(
+        &self,
+        ammo: Vec<Ammo>,
+        items: Vec<TarkovItem>,
+        tasks: Vec<TarkovTaskDetail>,
+    ) -> Result<TarkovCounts> {
+        anyhow::ensure!(!items.is_empty(), "物品数据解析出 0 件，上游格式可能变了");
+        anyhow::ensure!(!ammo.is_empty(), "弹药数据解析出 0 条，上游格式可能变了");
+        anyhow::ensure!(!tasks.is_empty(), "任务数据解析出 0 条，上游格式可能变了");
+        self.with(move |conn| {
+            let started = std::time::Instant::now();
+            let tx = conn.unchecked_transaction()?;
+            Self::write_ammo(&tx, &ammo)?;
+            Self::write_items(&tx, &items)?;
+            Self::write_tasks(&tx, &tasks)?;
+            let counts = snapshot_counts(&tx)?;
+            Self::write_setting(&tx, REFRESH_SETTING_KEY, &now_unix().to_string())?;
+            tx.commit()?;
+            tracing::debug!(elapsed = ?started.elapsed(), "塔科夫整组事务已提交");
+            Ok(counts)
+        }).await
+    }
+
+    /// 用同一条查询统计当前快照，避免读取过程中被新版本替换。
+    pub async fn tarkov_counts(&self) -> Result<TarkovCounts> {
+        self.with(snapshot_counts).await
+    }
+
     // ---- 塔科夫物品与跳蚤价格 ----
 
     /// 整表替换物品数据。返回写入行数。理由同 `replace_ammo`。
     pub async fn replace_items(&self, items: Vec<TarkovItem>) -> Result<usize> {
         self.with(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            tx.execute("DELETE FROM tarkov_item", [])?;
-            {
-                let mut stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO tarkov_item(id, normalized_name, name_zh, base_price, \
-                     last_low_price, avg24h_price, low24h_price, high24h_price, change_48h, \
-                     change_48h_percent, offer_count, sell_trader_name, sell_trader_price, \
-                     min_level_flea, grid_w, grid_h, weight, icon_url, image_url, wiki_link, \
-                     dev_link, last_scan) \
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
-                            ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
-                )?;
-                for it in &items {
-                    stmt.execute(rusqlite::params![
-                        it.id,
-                        it.normalized_name,
-                        it.name_zh,
-                        it.base_price,
-                        it.last_low_price,
-                        it.avg24h_price,
-                        it.low24h_price,
-                        it.high24h_price,
-                        it.change_48h,
-                        it.change_48h_percent,
-                        it.offer_count,
-                        it.sell_trader_name,
-                        it.sell_trader_price,
-                        it.min_level_flea,
-                        it.grid_w,
-                        it.grid_h,
-                        it.weight,
-                        it.icon_url,
-                        it.image_url,
-                        it.wiki_link,
-                        it.dev_link,
-                        it.last_scan,
-                    ])?;
-                }
-            }
+            Self::write_items(&tx, &items)?;
             tx.commit()?;
             Ok(items.len())
         })
         .await
+    }
+
+    fn write_items(tx: &Transaction<'_>, items: &[TarkovItem]) -> Result<()> {
+        tx.execute("DELETE FROM tarkov_item", [])?;
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO tarkov_item(id, normalized_name, name_zh, base_price, \
+             last_low_price, avg24h_price, low24h_price, high24h_price, change_48h, \
+             change_48h_percent, offer_count, sell_trader_name, sell_trader_price, \
+             min_level_flea, grid_w, grid_h, weight, icon_url, image_url, wiki_link, \
+             dev_link, last_scan) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
+                    ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+        )?;
+        for it in items {
+            stmt.execute(rusqlite::params![
+                it.id, it.normalized_name, it.name_zh, it.base_price, it.last_low_price,
+                it.avg24h_price, it.low24h_price, it.high24h_price, it.change_48h,
+                it.change_48h_percent, it.offer_count, it.sell_trader_name, it.sell_trader_price,
+                it.min_level_flea, it.grid_w, it.grid_h, it.weight, it.icon_url, it.image_url,
+                it.wiki_link, it.dev_link, it.last_scan,
+            ])?;
+        }
+        Ok(())
     }
 
     /// 按关键词检索物品，**按相关性排序**。
@@ -850,17 +883,11 @@ impl ResourceStore {
     /// 按游戏内 id 精确取一件物品。
     pub async fn get_item(&self, id: &str) -> Result<Option<TarkovItem>> {
         let id = id.to_string();
-        self.with(move |conn| {
-            let found = conn
-                .query_row(
-                    &format!("{SELECT_ITEMS} WHERE id = ?1"),
-                    rusqlite::params![id],
-                    read_item,
-                )
-                .optional()?;
-            Ok(found)
-        })
-        .await
+        self.with(move |conn| Self::load_item(conn, &id)).await
+    }
+
+    fn load_item(conn: &Connection, id: &str) -> Result<Option<TarkovItem>> {
+        Ok(conn.query_row(&format!("{SELECT_ITEMS} WHERE id = ?1"), [id], read_item).optional()?)
     }
 
     /// 物品表当前行数。为 0 表示还没导入过。
@@ -898,134 +925,103 @@ impl ResourceStore {
         })
     }
 
-    /// 整表替换任务数据（含六张子表）。返回**任务**条数。理由同 `replace_ammo`。
-    ///
-    /// 九张表在**同一个事务**里替换：中途失败就整体回滚，
-    /// 不会留下「任务在、目标没了」这种半截状态。
+    /// 在同一个事务内整表替换任务及其七张子表，返回任务条数。
     pub async fn replace_tasks(&self, items: Vec<TarkovTaskDetail>) -> Result<usize> {
         self.with(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            // 先删子表再删主表：虽然这里没开外键约束，但顺序反了将来加约束就炸。
-            for table in [
-                "tarkov_task_objective",
-                "tarkov_task_reward",
-                "tarkov_task_prereq",
-                "tarkov_task_successor",
-                "tarkov_task_key",
-                "tarkov_task_requirement",
-                "tarkov_task_fail",
-                "tarkov_task",
-            ] {
-                tx.execute(&format!("DELETE FROM {table}"), [])?;
-            }
-            {
-                let mut task_stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO tarkov_task(id, normalized_name, name_zh, name_en, \
-                     trader, trader_name_zh, trader_image, task_image, map, map_name_zh, \
-                     min_level, is_kappa, is_lightkeeper, experience, wiki_link, faction, \
-                     restartable, updated_at) \
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
-                             ?16, ?17, ?18)",
-                )?;
-                let mut obj_stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO tarkov_task_objective(task_id, ordinal, \
-                     objective_type, description_key, display_text, marks) \
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                )?;
-                let mut key_stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO tarkov_task_key(task_id, ordinal, map_name, keys) \
-                     VALUES(?1, ?2, ?3, ?4)",
-                )?;
-                let mut req_stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO tarkov_task_requirement(task_id, ordinal, text) \
-                     VALUES(?1, ?2, ?3)",
-                )?;
-                let mut fail_stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO tarkov_task_fail(task_id, ordinal, task_name, status) \
-                     VALUES(?1, ?2, ?3, ?4)",
-                )?;
-                let mut reward_stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO tarkov_task_reward(task_id, ordinal, kind, ref_id, \
-                     name_zh, amount, extra) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                )?;
-                let mut prereq_stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO tarkov_task_prereq(task_id, ordinal, prereq_id, status) \
-                     VALUES(?1, ?2, ?3, ?4)",
-                )?;
-                let mut succ_stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO tarkov_task_successor(task_id, ordinal, successor_id, \
-                     status) VALUES(?1, ?2, ?3, ?4)",
-                )?;
-
-                for detail in &items {
-                    let t = &detail.task;
-                    task_stmt.execute(rusqlite::params![
-                        t.id,
-                        t.normalized_name,
-                        t.name_zh,
-                        t.name_en,
-                        t.trader,
-                        t.trader_name_zh,
-                        t.trader_image,
-                        t.task_image,
-                        t.map,
-                        t.map_name_zh,
-                        t.min_level,
-                        t.is_kappa,
-                        t.is_lightkeeper,
-                        t.experience,
-                        t.wiki_link,
-                        t.faction,
-                        t.restartable,
-                        t.updated_at,
-                    ])?;
-                    for (i, o) in detail.objectives.iter().enumerate() {
-                        obj_stmt.execute(rusqlite::params![
-                            t.id,
-                            i as i64,
-                            o.objective_type,
-                            o.description_key,
-                            o.display_text,
-                            o.marks,
-                        ])?;
-                    }
-                    for (i, r) in detail.rewards.iter().enumerate() {
-                        reward_stmt.execute(rusqlite::params![
-                            t.id,
-                            i as i64,
-                            r.kind,
-                            r.ref_id,
-                            r.name_zh,
-                            r.amount,
-                            r.extra,
-                        ])?;
-                    }
-                    for (i, p) in detail.prereqs.iter().enumerate() {
-                        prereq_stmt.execute(rusqlite::params![t.id, i as i64, p.prereq_id, p.status])?;
-                    }
-                    for (i, s) in detail.successors.iter().enumerate() {
-                        succ_stmt.execute(rusqlite::params![
-                            t.id,
-                            i as i64,
-                            s.successor_id,
-                            s.status,
-                        ])?;
-                    }
-                    for (i, k) in detail.keys.iter().enumerate() {
-                        key_stmt.execute(rusqlite::params![t.id, i as i64, k.map_name, k.keys])?;
-                    }
-                    for (i, text) in detail.requirements.iter().enumerate() {
-                        req_stmt.execute(rusqlite::params![t.id, i as i64, text])?;
-                    }
-                    for (i, f) in detail.fails.iter().enumerate() {
-                        fail_stmt.execute(rusqlite::params![t.id, i as i64, f.task_name, f.status])?;
-                    }
-                }
-            }
+            Self::write_tasks(&tx, &items)?;
             tx.commit()?;
             Ok(items.len())
         })
         .await
+    }
+
+    fn write_tasks(tx: &Transaction<'_>, items: &[TarkovTaskDetail]) -> Result<()> {
+        // 先删子表再删主表，为将来的外键约束保留顺序。
+        for table in [
+            "tarkov_task_objective",
+            "tarkov_task_reward",
+            "tarkov_task_prereq",
+            "tarkov_task_successor",
+            "tarkov_task_key",
+            "tarkov_task_requirement",
+            "tarkov_task_fail",
+            "tarkov_task",
+        ] {
+            tx.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+        let mut task_stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO tarkov_task(id, normalized_name, name_zh, name_en, \
+             trader, trader_name_zh, trader_image, task_image, map, map_name_zh, \
+             min_level, is_kappa, is_lightkeeper, experience, wiki_link, faction, \
+             restartable, updated_at) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
+                     ?16, ?17, ?18)",
+        )?;
+        let mut obj_stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO tarkov_task_objective(task_id, ordinal, \
+             objective_type, description_key, display_text, marks) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        let mut key_stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO tarkov_task_key(task_id, ordinal, map_name, keys) \
+             VALUES(?1, ?2, ?3, ?4)",
+        )?;
+        let mut req_stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO tarkov_task_requirement(task_id, ordinal, text) \
+             VALUES(?1, ?2, ?3)",
+        )?;
+        let mut fail_stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO tarkov_task_fail(task_id, ordinal, task_name, status) \
+             VALUES(?1, ?2, ?3, ?4)",
+        )?;
+        let mut reward_stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO tarkov_task_reward(task_id, ordinal, kind, ref_id, \
+             name_zh, amount, extra) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        let mut prereq_stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO tarkov_task_prereq(task_id, ordinal, prereq_id, status) \
+             VALUES(?1, ?2, ?3, ?4)",
+        )?;
+        let mut succ_stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO tarkov_task_successor(task_id, ordinal, successor_id, \
+             status) VALUES(?1, ?2, ?3, ?4)",
+        )?;
+
+        for detail in items {
+            let t = &detail.task;
+            task_stmt.execute(rusqlite::params![
+                t.id, t.normalized_name, t.name_zh, t.name_en, t.trader, t.trader_name_zh,
+                t.trader_image, t.task_image, t.map, t.map_name_zh, t.min_level, t.is_kappa,
+                t.is_lightkeeper, t.experience, t.wiki_link, t.faction, t.restartable, t.updated_at,
+            ])?;
+            for (i, o) in detail.objectives.iter().enumerate() {
+                obj_stmt.execute(rusqlite::params![
+                    t.id, i as i64, o.objective_type, o.description_key, o.display_text, o.marks,
+                ])?;
+            }
+            for (i, r) in detail.rewards.iter().enumerate() {
+                reward_stmt.execute(rusqlite::params![
+                    t.id, i as i64, r.kind, r.ref_id, r.name_zh, r.amount, r.extra,
+                ])?;
+            }
+            for (i, p) in detail.prereqs.iter().enumerate() {
+                prereq_stmt.execute(rusqlite::params![t.id, i as i64, p.prereq_id, p.status])?;
+            }
+            for (i, s) in detail.successors.iter().enumerate() {
+                succ_stmt.execute(rusqlite::params![t.id, i as i64, s.successor_id, s.status])?;
+            }
+            for (i, k) in detail.keys.iter().enumerate() {
+                key_stmt.execute(rusqlite::params![t.id, i as i64, k.map_name, k.keys])?;
+            }
+            for (i, text) in detail.requirements.iter().enumerate() {
+                req_stmt.execute(rusqlite::params![t.id, i as i64, text])?;
+            }
+            for (i, f) in detail.fails.iter().enumerate() {
+                fail_stmt.execute(rusqlite::params![t.id, i as i64, f.task_name, f.status])?;
+            }
+        }
+        Ok(())
     }
 
     /// 按关键词检索任务。`tokens` 的语义同 `search_ammo`。
@@ -1055,6 +1051,8 @@ impl ResourceStore {
     /// 「这个任务没有目标」是两回事。
     pub async fn task_detail(&self, id: String) -> Result<Option<TarkovTaskDetail>> {
         self.with(move |conn| {
+            // 即便另一个连接正发布新版本，主表和所有子表也要读到同一份快照。
+            let conn = conn.unchecked_transaction()?;
             let sql = format!("{SELECT_TASKS} WHERE id = ?1");
             let task = conn
                 .query_row(&sql, [&id], Self::read_task)
@@ -1232,35 +1230,29 @@ impl ResourceStore {
     pub async fn replace_ammo(&self, items: Vec<Ammo>) -> Result<usize> {
         self.with(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            tx.execute("DELETE FROM ammo", [])?;
-            {
-                let mut stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO ammo(id, normalized_name, name_zh, caliber, damage, \
-                     penetration_power, armor_damage, fragmentation_chance, initial_speed, \
-                     projectile_count, tracer, base_price) \
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                )?;
-                for a in &items {
-                    stmt.execute(rusqlite::params![
-                        a.id,
-                        a.normalized_name,
-                        a.name_zh,
-                        a.caliber,
-                        a.damage,
-                        a.penetration_power,
-                        a.armor_damage,
-                        a.fragmentation_chance,
-                        a.initial_speed,
-                        a.projectile_count,
-                        a.tracer,
-                        a.base_price,
-                    ])?;
-                }
-            }
+            Self::write_ammo(&tx, &items)?;
             tx.commit()?;
             Ok(items.len())
         })
         .await
+    }
+
+    fn write_ammo(tx: &Transaction<'_>, items: &[Ammo]) -> Result<()> {
+        tx.execute("DELETE FROM ammo", [])?;
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO ammo(id, normalized_name, name_zh, caliber, damage, \
+             penetration_power, armor_damage, fragmentation_chance, initial_speed, \
+             projectile_count, tracer, base_price) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?;
+        for a in items {
+            stmt.execute(rusqlite::params![
+                a.id, a.normalized_name, a.name_zh, a.caliber, a.damage, a.penetration_power,
+                a.armor_damage, a.fragmentation_chance, a.initial_speed, a.projectile_count,
+                a.tracer, a.base_price,
+            ])?;
+        }
+        Ok(())
     }
 
     /// 按关键词检索弹药。
@@ -1282,20 +1274,25 @@ impl ResourceStore {
         .await
     }
 
-    /// 按游戏内 id 精确取一发弹药。详情视图用它。
+    /// 按游戏内 id 精确取一发弹药。
     pub async fn get_ammo(&self, id: &str) -> Result<Option<Ammo>> {
         let id = id.to_string();
+        self.with(move |conn| Self::load_ammo(conn, &id)).await
+    }
+
+    fn load_ammo(conn: &Connection, id: &str) -> Result<Option<Ammo>> {
+        Ok(conn.query_row(&format!("{SELECT_AMMO} WHERE id = ?1"), [id], read_ammo).optional()?)
+    }
+
+    /// 在同一个读事务里取弹道和物品信息。物品缺失时仍可展示弹道。
+    pub async fn ammo_detail(&self, id: &str) -> Result<Option<(Ammo, Option<TarkovItem>)>> {
+        let id = id.to_string();
         self.with(move |conn| {
-            let found = conn
-                .query_row(
-                    &format!("{SELECT_AMMO} WHERE id = ?1"),
-                    rusqlite::params![id],
-                    read_ammo,
-                )
-                .optional()?;
-            Ok(found)
-        })
-        .await
+            let tx = conn.unchecked_transaction()?;
+            let Some(ammo) = Self::load_ammo(&tx, &id)? else { return Ok(None) };
+            let item = Self::load_item(&tx, &id)?;
+            Ok(Some((ammo, item)))
+        }).await
     }
 
     /// 命中的总条数 —— 列表顶部「匹配 N 发，显示前 M」用它。
@@ -1426,15 +1423,16 @@ impl ResourceStore {
     /// 写一条系统设置。
     pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
         let (key, value) = (key.to_string(), value.to_string());
-        self.with(move |conn| {
-            conn.execute(
-                "INSERT INTO settings(key, value, updated_at) VALUES(?1, ?2, ?3) \
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                rusqlite::params![key, value, now_unix()],
-            )?;
-            Ok(())
-        })
-        .await
+        self.with(move |conn| Self::write_setting(conn, &key, &value)).await
+    }
+
+    fn write_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+        conn.execute(
+            "INSERT INTO settings(key, value, updated_at) VALUES(?1, ?2, ?3) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            rusqlite::params![key, value, now_unix()],
+        )?;
+        Ok(())
     }
 }
 
@@ -1842,6 +1840,107 @@ mod tests {
         }
     }
 
+    async fn publish(s: &ResourceStore, version: &str) -> Result<TarkovCounts> {
+        s.publish_tarkov(
+            vec![ammo("a", version, 20)],
+            vec![item("a", version, Some(123))],
+            vec![task(version, version, "prapor", 1)],
+        ).await
+    }
+
+    #[tokio::test]
+    async fn tarkov_snapshot_rolls_back_items_tasks_children_and_timestamp_together() {
+        let s = store();
+        let counts = publish(&s, "old").await.unwrap();
+        assert_eq!(counts, TarkovCounts { ammo: 1, items: 1, tasks: 1 });
+        // 固定旧时间戳，避免两次发布在同一秒完成导致误判。
+        s.set_setting(REFRESH_SETTING_KEY, "123").await.unwrap();
+        for table in ["tarkov_item", "tarkov_task", "tarkov_task_reward", "settings"] {
+            s.conn.lock().unwrap().execute_batch(&format!(
+                "CREATE TRIGGER fail_publish BEFORE INSERT ON {table}
+                 BEGIN SELECT RAISE(ABORT, 'mock failure'); END;"
+            )).unwrap();
+            let err = publish(&s, "new").await.unwrap_err();
+            assert!(err.to_string().contains("mock failure"), "{table}: {err:#}");
+            s.conn.lock().unwrap().execute_batch("DROP TRIGGER fail_publish").unwrap();
+            assert_eq!(s.tarkov_counts().await.unwrap(), counts);
+            let (a, it) = s.ammo_detail("a").await.unwrap().unwrap();
+            assert_eq!(a.normalized_name, "old");
+            assert_eq!(it.unwrap().normalized_name, "old");
+            assert_eq!(s.task_detail("old".into()).await.unwrap().unwrap().rewards.len(), 1);
+            assert!(s.task_detail("new".into()).await.unwrap().is_none());
+            assert_eq!(s.get_setting(REFRESH_SETTING_KEY).await.unwrap().as_deref(), Some("123"));
+        }
+        publish(&s, "new").await.unwrap();
+        assert_ne!(s.get_setting(REFRESH_SETTING_KEY).await.unwrap().as_deref(), Some("123"));
+        let (a, it) = s.ammo_detail("a").await.unwrap().unwrap();
+        assert_eq!(a.normalized_name, "new");
+        assert_eq!(it.unwrap().normalized_name, "new");
+        assert!(s.task_detail("old".into()).await.unwrap().is_none());
+        assert!(s.task_detail("new".into()).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn tarkov_snapshot_rejects_empty_groups_and_allows_missing_item_details() {
+        let s = store();
+        publish(&s, "old").await.unwrap();
+        assert!(s.publish_tarkov(vec![ammo("b", "bad", 20)], vec![], vec![]).await.is_err());
+        assert!(s.ammo_detail("b").await.unwrap().is_none());
+        s.replace_items(vec![]).await.unwrap();
+        let (a, it) = s.ammo_detail("a").await.unwrap().unwrap();
+        assert_eq!(a.normalized_name, "old");
+        assert!(it.is_none());
+    }
+
+    /// 用两条资源连接和一条消息写线程模拟发布期间的读写，避免单连接锁掩盖跨表读问题。
+    #[tokio::test]
+    async fn tarkov_snapshot_is_consistent_during_concurrent_message_writes() {
+        use crate::{MessageStore, NewMessage, Scope, StoreConfig, open_resource_store};
+        use std::time::Instant;
+
+        let dir = std::env::temp_dir().join(format!("qqbot-snapshot-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let path = dir.join("snapshot.db");
+        let publisher = open_resource_store(path.clone()).await.unwrap();
+        let reader = open_resource_store(path.clone()).await.unwrap();
+        let messages = MessageStore::open(StoreConfig { path, ..StoreConfig::default() }).unwrap();
+        let make = |version: &str| {
+            let ammo = (0..200).map(|i| ammo(&format!("id{i}"), version, 10)).collect();
+            let items = (0..5500).map(|i| item(&format!("id{i}"), version, Some(150))).collect();
+            let tasks = (0..500).map(|i| task(&format!("t{i}"), version, "trader", 1)).collect();
+            (ammo, items, tasks)
+        };
+        let (a, i, t) = make("old");
+        publisher.publish_tarkov(a, i, t).await.unwrap();
+        let (a, i, t) = make("new");
+        let publication = async {
+            let started = Instant::now();
+            publisher.publish_tarkov(a, i, t).await.unwrap();
+            started.elapsed()
+        };
+        let reads = async {
+            for _ in 0..30 {
+                let (ammo, item) = reader.ammo_detail("id0").await.unwrap().unwrap();
+                assert_eq!(ammo.normalized_name, item.unwrap().normalized_name);
+            }
+        };
+        let message_write = async {
+            // 先让发布取得写锁。只记录时延，不对硬件性能或调度顺序作断言。
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let started = Instant::now();
+            messages.record(NewMessage {
+                id: "M".into(), scope: Scope::Group, target_id: "G".into(),
+                sender_id: None, sender_name: None, event_name: "test".into(),
+                content: "测试".into(), raw: None, created_at: 0,
+            });
+            messages.flush().await.unwrap();
+            started.elapsed()
+        };
+        let (elapsed, (), latency) = tokio::join!(publication, reads, message_write);
+        eprintln!("整组发布时间 {elapsed:?}，并发消息提交耗时 {latency:?}");
+        assert_eq!(messages.write_counts(), (1, 1, 0, 0));
+        assert_eq!(reader.ammo_detail("id0").await.unwrap().unwrap().0.normalized_name, "new");
+    }
+
     /// 相关性排序：完全匹配 > 前缀 > 其它；`count_items` 与检索条件必须一致。
     #[tokio::test]
     async fn item_replace_ranks_matches_and_gets_by_id() {
@@ -2041,4 +2140,3 @@ mod tests {
         assert_eq!(left, 0, "已清空的控制者列表不该被重新播种");
     }
 }
-

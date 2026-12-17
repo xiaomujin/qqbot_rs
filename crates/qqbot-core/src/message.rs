@@ -37,7 +37,7 @@ impl Body {
 /// 一次发送请求。
 ///
 /// `reply_to` 存在即走**被动回复**（官方：单聊 60 分钟 / 4 次，群聊 5 分钟 / 5 次）；
-/// 否则走**主动消息**，受单关系 20/min、1000/天 配额约束。
+/// `event_id` 也是被动凭证。两种凭证均缺失时走主动消息，受单关系配额约束。
 #[derive(Debug, Clone)]
 pub struct SendRequest {
     pub target: Target,
@@ -104,11 +104,13 @@ impl SendRequest {
 
     pub fn replying_to(mut self, msg_id: impl Into<String>) -> Self {
         self.reply_to = Some(msg_id.into());
+        self.event_id = None;
         self
     }
 
     pub fn responding_to_event(mut self, event_id: impl Into<String>) -> Self {
-        self.event_id = Some(event_id.into());
+        self.reply_to = None;
+        self.event_id = Some(event_id.into()).filter(|id| !id.trim().is_empty());
         self
     }
 

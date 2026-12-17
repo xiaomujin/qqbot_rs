@@ -38,7 +38,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use qqbot_core::{Ctx, Handled, Handler};
+use qqbot_core::{CoreError, Ctx, Handled, Handler};
 use qqbot_render::Card;
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -52,6 +52,9 @@ const RATE_LIMITED_CODE: i64 = 429;
 /// 所以等 1 秒基本必中，3 秒是给「别人也在用同一个 token」留的余量。
 /// 总等待 4 秒，远小于群聊被动窗口（5 分钟），用户感知不到。
 const RATE_LIMIT_BACKOFF: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
+
+/// 整轮重试失败后短暂退避，避免同时等日报的每条消息都再跑一轮请求。
+const FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 
 /// 退回旧图的最长时限。
 ///
@@ -206,6 +209,13 @@ enum Fetched {
     Card(Card),
 }
 
+#[derive(Default)]
+struct DailyCache {
+    last: Option<Cached>,
+    /// 与上次的成功内容分开记，失败或命中退避都不能延长旧图的有效期。
+    failure: Option<(Instant, String)>,
+}
+
 /// 日报插件。
 pub struct DailyPlugin {
     config: DailyConfig,
@@ -216,9 +226,8 @@ pub struct DailyPlugin {
     /// 退回旧图的最长时限，生产固定为 [`STALE_IMAGE_MAX_AGE`]。
     /// 同样是字段，只为让测试不必等到真的过期。
     stale_max_age: Duration,
-    /// 只缓存一份结果。用 `Mutex` 而不是无锁结构：并发触发时只让一个请求
-    /// 打到上游，其余在锁上等待后直接命中缓存。
-    cache: Mutex<Option<Cached>>,
+    /// 同时只刷新一次，等待者复用这轮的结果，失败也一样。
+    cache: Mutex<DailyCache>,
 }
 
 impl DailyPlugin {
@@ -228,7 +237,7 @@ impl DailyPlugin {
             http,
             retry_delays: RATE_LIMIT_BACKOFF.to_vec(),
             stale_max_age: STALE_IMAGE_MAX_AGE,
-            cache: Mutex::new(None),
+            cache: Mutex::new(DailyCache::default()),
         }
     }
 
@@ -253,61 +262,45 @@ impl DailyPlugin {
     /// 旧图只在「连 JSON 都没拿到」这种情形下才有机会出场，并且受
     /// [`STALE_IMAGE_MAX_AGE`] 限制；进程起来后一次都没成功过则如实报错。
     async fn content(&self) -> Result<Content, String> {
+        let requested = Instant::now();
         let mut guard = self.cache.lock().await;
-        if let Some(hit) = guard.as_ref()
+        if let Some(hit) = guard.last.as_ref()
             && hit.age() < self.config.cache
         {
             return Ok(hit.to_content());
         }
-
-        match self.fetch().await {
-            Ok(Fetched::Image { bytes, file_name }) => {
-                let bytes = Arc::new(bytes);
-                *guard = Some(Cached::Image {
-                    bytes: Arc::clone(&bytes),
-                    file_name: file_name.clone(),
-                    at: Instant::now(),
-                });
-                Ok(Content::Image(bytes, file_name))
-            }
-            Ok(Fetched::Card(card)) => {
-                let card = Arc::new(card);
-                *guard = Some(Cached::Card { card: Arc::clone(&card), at: Instant::now() });
-                Ok(Content::Card(card))
-            }
-            Err(reason) => match guard.as_ref() {
-                Some(stale) if stale.age() < self.stale_max_age => match stale.image() {
-                    Some((bytes, file_name)) => {
-                        tracing::warn!(
-                            error = %reason,
-                            age_secs = stale.age().as_secs(),
-                            "日报拉取失败，退回上次成功的图"
-                        );
-                        Ok(Content::Image(bytes, file_name))
-                    }
-                    // 缓存里是卡片：卡片是按当天内容画的，退回它就可能「顶」一张
-                    // 日期不对的图（2026-11-19 那次事故的形态）。宁可报错。
-                    None => {
-                        tracing::warn!(
-                            error = %reason,
-                            age_secs = stale.age().as_secs(),
-                            "日报拉取失败，缓存里只有卡片，不拿它当旧图退回"
-                        );
-                        Err(reason)
-                    }
-                },
-                Some(stale) => {
-                    tracing::warn!(
-                        error = %reason,
-                        age_secs = stale.age().as_secs(),
-                        max_secs = self.stale_max_age.as_secs(),
-                        "日报拉取失败，缓存已超过可用时限，不再退回"
-                    );
-                    Err(reason)
-                }
-                None => Err(reason),
-            },
+        if let Some((at, reason)) = &guard.failure
+            && (requested <= *at || at.elapsed() < FAILURE_BACKOFF)
+        {
+            return self.stale_or_error(guard.last.as_ref(), reason.clone());
         }
+
+        let cached = match self.fetch().await {
+            Ok(Fetched::Image { bytes, file_name }) => Cached::Image {
+                bytes: Arc::new(bytes), file_name, at: Instant::now(),
+            },
+            Ok(Fetched::Card(card)) => Cached::Card { card: Arc::new(card), at: Instant::now() },
+            Err(reason) => {
+                guard.failure = Some((Instant::now(), reason.clone()));
+                return self.stale_or_error(guard.last.as_ref(), reason);
+            }
+        };
+        let content = cached.to_content();
+        guard.last = Some(cached);
+        guard.failure = None;
+        Ok(content)
+    }
+
+    fn stale_or_error(&self, last: Option<&Cached>, reason: String) -> Result<Content, String> {
+        // 每次兜底都重判原图年龄；卡片按当天内容排版，不可用来冒充今天的新闻。
+        if let Some(stale) = last
+            && stale.age() < self.stale_max_age
+            && let Some((bytes, file_name)) = stale.image()
+        {
+            tracing::warn!(error = %reason, age_secs = stale.age().as_secs(), "日报拉取失败，退回上次成功的图");
+            return Ok(Content::Image(bytes, file_name));
+        }
+        Err(reason)
     }
 
     /// 拉取一份早报：优先图，图拿不到就本地画卡片。
@@ -334,7 +327,7 @@ impl DailyPlugin {
             {
                 Ok(bytes) => return Ok(Fetched::Image { bytes, file_name }),
                 Err(err) => {
-                    tracing::warn!(error = %err, url = image_url, "日报图片下载失败，改发本地卡片");
+                    tracing::warn!(error = %err, "日报图片下载失败，改发本地卡片");
                     image_error = Some(err.to_string());
                 }
             }
@@ -407,9 +400,10 @@ impl Handler for DailyPlugin {
             Ok(Content::Card(card)) => {
                 if let Err(err) = ctx.reply.card(&card).await {
                     tracing::warn!(error = %err, hint = err.hint().unwrap_or("-"), "日报卡片发送失败");
-                    // 卡片是最后一级兜底，不再退文字版；至少把原因说出来，
-                    // 否则用户只看到「机器人没理我」。
-                    let _ = ctx.reply.text(format!("日报获取失败：{err}")).await;
+                    // 请求可能已送达，不能再追加一条互相矛盾的失败提示。
+                    if !matches!(err, CoreError::DeliveryUnknown) {
+                        let _ = ctx.reply.text("日报卡片发送失败，请稍后再试").await;
+                    }
                 }
             }
             Err(reason) => {
@@ -879,6 +873,32 @@ mod tests {
             }
             handle.await.expect("mock 服务器任务不应 panic");
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_failures_are_shared_and_retry_after_backoff() {
+        let (base, handle) = scripted_server(|_| vec![
+            r#"{"code":400,"message":"暂不可用"}"#.to_string(),
+            r#"{"code":200,"data":{"news":["恢复"]}}"#.to_string(),
+        ]).await;
+        let plugin = Arc::new(DailyPlugin::new(
+            DailyConfig { api_url: base, token: "test".into(), cache: Duration::from_secs(60) },
+            crate::http::build_client().unwrap(),
+        ));
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let p = Arc::clone(&plugin);
+            requests.spawn(async move { p.content().await });
+        }
+        while let Some(reply) = requests.join_next().await {
+            assert!(reply.unwrap().unwrap_err().contains("code=400"));
+        }
+        // 第二个响应应当只在退避结束后被取走，期间绝不重置失败时间。
+        assert!(plugin.content().await.unwrap_err().contains("code=400"));
+        plugin.cache.lock().await.failure.as_mut().unwrap().0 = Instant::now() - FAILURE_BACKOFF;
+        assert!(matches!(plugin.content().await, Ok(Content::Card(_))));
+        assert!(plugin.cache.lock().await.failure.is_none());
+        handle.await.unwrap();
     }
 
     /// 刷新失败时的兜底：**只能**退回上一次那张图，而且有陈旧时限。

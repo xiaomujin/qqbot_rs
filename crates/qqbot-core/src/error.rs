@@ -30,4 +30,8 @@ pub enum CoreError {
 
     #[error("发送结果通道被取消")]
     Canceled,
+
+    /// 请求已交给发送端，响应丢失时重发可能导致重复回复。
+    #[error("消息已提交，送达结果未知")]
+    DeliveryUnknown,
 }

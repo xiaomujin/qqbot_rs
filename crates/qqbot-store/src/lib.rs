@@ -38,7 +38,7 @@ use anyhow::{Context, Result};
 
 pub use model::{fmt_unix, now_unix, NewMessage, Scope, MAX_CONTENT_CHARS};
 pub use resource::{
-    Ammo, REFRESH_SETTING_KEY, TarkovItem, TarkovObjective, TarkovPrereq, TarkovReward, TarkovSuccessor, TarkovTask,
+    Ammo, REFRESH_SETTING_KEY, TarkovCounts, TarkovItem, TarkovObjective, TarkovPrereq, TarkovReward, TarkovSuccessor, TarkovTask,
     TarkovTaskDetail, TarkovTaskFail, TarkovTaskKey,
     KeywordEntry, Resource, ResourceScope, ResourceSpec, ResourceStore, DEFAULT_SYSTEM_CONTROLLER,
     SYSTEM_OWNER,
@@ -169,7 +169,10 @@ impl MessageStore {
         self.writer.record(msg);
     }
 
-    /// flush 屏障：返回表示「**此前**已入队的写入都已提交」，之后的写入不保证。
+    /// 提交屏障之前已入队的写入，报告自上次确认以来的 SQL 失败（含自动提交）。
+    ///
+    /// 成功表示该区间无丢批。失败按调用开始时的已确认行数计算，并发屏障可能报告
+    /// 同一故障。超时或取消的调用不会确认故障，后续屏障仍能观察到它。
     ///
     /// 给测试与运维工具用（在这之前只能 sleep 猜 `flush_interval`）。
     /// 消息热路径不用它 —— `record` 仍然是非阻塞的。
@@ -209,15 +212,28 @@ impl MessageStore {
         &self.cfg
     }
 
-    pub async fn stats(&self) -> Result<StoreStats> {
+    /// 无需查询数据库的写入计数，依次为已入队、已提交、未入队丢弃、SQL 失败行数。
+    /// 各字段独立瞬时采样，并发写入时不保证四者来自同一时刻。
+    pub fn write_counts(&self) -> (u64, u64, u64, u64) {
         let s = &self.writer.stats;
+        (
+            s.enqueued.load(Ordering::Relaxed),
+            s.written.load(Ordering::Relaxed),
+            s.dropped.load(Ordering::Relaxed),
+            s.failed_rows.load(Ordering::Relaxed),
+        )
+    }
+
+    pub async fn stats(&self) -> Result<StoreStats> {
+        let rows = self.count().await?;
+        let (enqueued, written, dropped, failed_rows) = self.write_counts();
         Ok(StoreStats {
-            rows: self.count().await?,
-            enqueued: s.enqueued.load(Ordering::Relaxed),
-            written: s.written.load(Ordering::Relaxed),
-            dropped: s.dropped.load(Ordering::Relaxed),
-            failed_rows: s.failed_rows.load(Ordering::Relaxed),
-            batches: s.batches.load(Ordering::Relaxed),
+            rows,
+            enqueued,
+            written,
+            dropped,
+            failed_rows,
+            batches: self.writer.stats.batches.load(Ordering::Relaxed),
             retention_days: self.cfg.retention_days(),
         })
     }

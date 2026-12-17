@@ -7,7 +7,7 @@
 //! ⚠️ 注意：**不是**每个群一个 actor，而是固定 N 个 actor，每个内部持有
 //! `HashMap<SessionKey, SessionState>`。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -122,6 +122,9 @@ pub struct PassiveWindow {
     pub remaining: u8,
 }
 
+// 活跃群的全量消息也要登记，限制每个会话的驻留记录数。超限时先淘汰最早的窗口。
+const MAX_WINDOWS: usize = 256;
+
 /// 单个会话的状态。
 #[derive(Debug)]
 pub struct SessionState {
@@ -129,7 +132,7 @@ pub struct SessionState {
     rules: WindowRules,
     /// 被动回复序号，同一 `msg_id` 下必须递增，否则重复发送会被拒绝。
     msg_seq: u32,
-    window: Option<PassiveWindow>,
+    windows: VecDeque<PassiveWindow>,
     quota: Quota,
     last_active: Instant,
 }
@@ -141,7 +144,7 @@ impl SessionState {
             is_group,
             rules,
             msg_seq: 0,
-            window: None,
+            windows: VecDeque::new(),
             quota: Quota::new(QuotaRules::DEFAULT, now),
             last_active: now,
         }
@@ -171,20 +174,30 @@ impl SessionState {
     ///
     /// 窗口从**收到消息**时开始计时，而不是从回复时开始，否则窗口会被错误放大。
     pub fn observe(&mut self, msg_id: &str, now: Instant) {
-        self.last_active = now;
-        self.window = Some(PassiveWindow {
+        self.last_active = self.last_active.max(now);
+        self.expire_window(self.last_active);
+        let deadline = now + self.rules.ttl;
+        if deadline <= self.last_active || self.windows.iter().any(|w| w.msg_id == msg_id) {
+            return;
+        }
+        // 并发派发可能打乱观察顺序，按接收时间排序，便于从队首过期。
+        let pos = self.windows.partition_point(|w| w.deadline <= deadline);
+        self.windows.insert(pos, PassiveWindow {
             msg_id: msg_id.to_string(),
-            deadline: now + self.rules.ttl,
+            deadline,
             remaining: self.rules.max_replies,
         });
+        if self.windows.len() > MAX_WINDOWS {
+            self.windows.pop_front();
+        }
     }
 
     /// 尝试分配一个被动回复序号。
     ///
     /// 返回 `Some(msg_seq)` 表示可以被动回复；`None` 表示窗口不匹配/已过期/次数用尽。
     pub fn allocate_passive(&mut self, msg_id: &str, now: Instant) -> Option<u32> {
-        let window = self.window.as_mut()?;
-        if window.msg_id != msg_id || now >= window.deadline || window.remaining == 0 {
+        let window = self.windows.iter_mut().rev().find(|w| w.msg_id == msg_id)?;
+        if now >= window.deadline || window.remaining == 0 {
             return None;
         }
         window.remaining -= 1;
@@ -199,9 +212,9 @@ impl SessionState {
         self.quota.try_consume(now)
     }
 
-    /// 当前被动窗口剩余次数（0 表示不可被动回复）。
+    /// 最近一条消息的被动窗口剩余次数（0 表示不可被动回复）。
     pub fn passive_remaining(&self, now: Instant) -> u8 {
-        match &self.window {
+        match self.windows.back() {
             Some(w) if now < w.deadline => w.remaining,
             _ => 0,
         }
@@ -209,8 +222,8 @@ impl SessionState {
 
     /// 丢弃过期的被动窗口。
     pub fn expire_window(&mut self, now: Instant) {
-        if let Some(w) = &self.window && now >= w.deadline {
-            self.window = None;
+        while self.windows.front().is_some_and(|w| now >= w.deadline) {
+            self.windows.pop_front();
         }
     }
 }
@@ -218,11 +231,13 @@ impl SessionState {
 /// 发往某个会话 shard 的消息。
 pub enum SessionMsg {
     /// 登记被动回复窗口（收到入站消息时调用，fire-and-forget）。
-    Observe { key: String, msg_id: String, is_group: bool },
+    Observe { key: String, msg_id: String, is_group: bool, received: Instant },
     /// 发送消息。
     Send {
         key: String,
         request: SendRequest,
+        deadline: tokio::time::Instant,
+        started: oneshot::Sender<()>,
         ack: oneshot::Sender<Result<SendResult, CoreError>>,
     },
 }
@@ -275,6 +290,10 @@ impl SessionRegistry {
 
     /// 登记被动回复窗口（失败仅记录日志，不影响主流程）。
     pub fn observe(&self, target: &Target, msg_id: &str) {
+        self.observe_at(target, msg_id, Instant::now());
+    }
+
+    pub(crate) fn observe_at(&self, target: &Target, msg_id: &str, received: Instant) {
         let key = target.key();
         // 先把借用用完再移动 key：`Target::key()` 内部是 format!，
         // 重复调用等于每条入站消息白付一次分配 + 一次哈希。
@@ -283,6 +302,7 @@ impl SessionRegistry {
             key,
             msg_id: msg_id.to_string(),
             is_group: target.is_group(),
+            received,
         };
         // 用 key 路由到同一个 shard，保证与后续 Send 的顺序一致。
         if let Err(err) = shard.try_send(msg) {
@@ -294,26 +314,34 @@ impl SessionRegistry {
     pub async fn send(&self, request: SendRequest) -> Result<SendResult, CoreError> {
         let key = request.target.key();
         let (ack_tx, ack_rx) = oneshot::channel();
+        let (started, mut start_rx) = oneshot::channel();
+        let deadline = tokio::time::Instant::now() + self.timeout;
         // ⚠️ 入队也必须受超时保护：shard 队列有界，而 actor 在 handle_send 里
         // 串行 await 一次 HTTP 调用。队列满时裸 `send().await` 会无限期挂起，
         // 而这段等待还占着 dispatch 的并发许可。
-        match self
-            .route(&key)
-            .send_timeout(SessionMsg::Send { key, request, ack: ack_tx }, self.timeout)
-            .await
-        {
-            Ok(()) => {}
-            Err(mpsc::error::SendTimeoutError::Closed(_)) => return Err(CoreError::Closed),
-            Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
+        let shard = self.route(&key);
+        let msg = SessionMsg::Send { key, request, deadline, started, ack: ack_tx };
+        match tokio::time::timeout_at(deadline, shard.send(msg)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(CoreError::Closed),
+            Err(_) => {
                 tracing::warn!("会话 shard 队列已满，入队超时");
                 return Err(CoreError::Canceled);
             }
         }
 
-        match tokio::time::timeout(self.timeout, ack_rx).await {
+        match tokio::time::timeout_at(deadline, ack_rx).await {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(CoreError::Canceled),
-            Err(_) => Err(CoreError::Canceled),
+            _ => {
+                // close 和分片的 started.send 只有一方能先成功。抢到发送权后，
+                // 即使 HTTP 响应丢失也不能让上层把这次请求当成「确定没发」。
+                start_rx.close();
+                if start_rx.try_recv().is_ok() {
+                    Err(CoreError::DeliveryUnknown)
+                } else {
+                    Err(CoreError::Canceled)
+                }
+            }
         }
     }
 
@@ -370,15 +398,21 @@ impl SessionShard {
                 msg = inbox.recv() => {
                     let Some(msg) = msg else { break };
                     match msg {
-                        SessionMsg::Observe { key, msg_id, is_group } => {
+                        SessionMsg::Observe { key, msg_id, is_group, received } => {
                             let now = Instant::now();
                             states
                                 .entry(key)
                                 .or_insert_with(|| SessionState::new(is_group, now))
-                                .observe(&msg_id, now);
+                                .observe(&msg_id, received);
                         }
-                        SessionMsg::Send { key, request, ack } => {
-                            let result = handle_send(api.as_ref(), &mut states, &key, request).await;
+                        SessionMsg::Send { key, request, deadline, started, ack } => {
+                            if tokio::time::Instant::now() >= deadline || ack.is_closed() || started.send(()).is_err() {
+                                let _ = ack.send(Err(CoreError::Canceled));
+                                continue;
+                            }
+                            let send = handle_send(api.as_ref(), &mut states, &key, request);
+                            let result = tokio::time::timeout_at(deadline, send).await
+                                .unwrap_or(Err(CoreError::DeliveryUnknown));
                             let _ = ack.send(result);
                         }
                     }
@@ -392,7 +426,10 @@ impl SessionShard {
 /// 回收长期空闲的会话状态，避免 `HashMap` 只增不减。
 fn evict_idle(states: &mut HashMap<String, SessionState>, now: Instant, shard: usize) {
     let before = states.len();
-    states.retain(|_, s| now.saturating_duration_since(s.last_active()) < SESSION_IDLE_TTL);
+    states.retain(|_, s| {
+        s.expire_window(now);
+        now.saturating_duration_since(s.last_active()) < SESSION_IDLE_TTL
+    });
     let removed = before - states.len();
     if removed > 0 {
         metrics::counter!("qqbot_session_evicted_total").increment(removed as u64);
@@ -408,9 +445,12 @@ async fn handle_send(
 ) -> Result<SendResult, CoreError> {
     let now = Instant::now();
     let is_group = request.target.is_group();
+    if request.event_id.as_ref().is_some_and(|id| id.trim().is_empty() || request.reply_to.is_some()) {
+        return Err(CoreError::Api(ApiError::Protocol("事件凭证为空或与消息凭证冲突".into())));
+    }
 
     // 1) 状态决策放在独立作用域内完成：&mut SessionState 绝不跨 await 持有。
-    let (msg_id, msg_seq) = {
+    let (msg_id, msg_seq, mode) = {
         let state = states
             .entry(key.to_string())
             .or_insert_with(|| SessionState::new(is_group, now));
@@ -422,20 +462,19 @@ async fn handle_send(
             .and_then(|id| state.allocate_passive(id, now).map(|seq| (id.to_string(), seq)));
 
         match passive {
-            Some((id, seq)) => (Some(id), Some(seq)),
+            Some((id, seq)) => (Some(id), Some(seq), "passive"),
+            None if request.event_id.is_some() => (None, None, "event"),
             None => {
                 // 被动不可用（无凭证 / 窗口过期 / 次数用尽）→ 走主动消息，消耗配额
                 if !state.try_active(now) {
                     metrics::counter!("qqbot_send_rejected_total", "reason" => "quota").increment(1);
                     return Err(CoreError::QuotaExceeded);
                 }
-                (None, None)
+                (None, None, "active")
             }
         }
     };
 
-    // 先算 mode，`msg_id` 就能直接 move 进 message，省一次堆分配。
-    let mode = if msg_id.is_some() { "passive" } else { "active" };
     let mut message = request.to_out_message();
     message.msg_id = msg_id;
     message.msg_seq = msg_seq;
@@ -454,7 +493,10 @@ async fn handle_send(
             let state = states
                 .entry(key.to_string())
                 .or_insert_with(|| SessionState::new(is_group, retry_now));
-            state.expire_window(retry_now);
+            // 服务端可能比本地先判过期，保留零次数记录，避免重推重新开启窗口。
+            if let Some(window) = state.windows.iter_mut().find(|w| Some(&w.msg_id) == message.msg_id.as_ref()) {
+                window.remaining = 0;
+            }
             state.try_active(retry_now)
         };
         if !allowed {
@@ -471,7 +513,7 @@ async fn handle_send(
         if let Err(e) = &retry_result {
             tracing::warn!(key, error = %e, "主动消息重试仍失败");
         }
-        return retry_result.map_err(CoreError::Api);
+        return retry_result.map_err(send_error);
     }
 
     match &result {
@@ -490,7 +532,15 @@ async fn handle_send(
         }
     }
 
-    result.map_err(CoreError::Api)
+    result.map_err(send_error)
+}
+
+fn send_error(err: ApiError) -> CoreError {
+    match err {
+        ApiError::Http(ref e) if !e.is_connect() && !e.is_builder() => CoreError::DeliveryUnknown,
+        ApiError::Json(_) => CoreError::DeliveryUnknown,
+        other => CoreError::Api(other),
+    }
 }
 
 /// 供外部（如 Bot 运行时）复用的 shard 数量建议。
@@ -606,15 +656,24 @@ mod tests {
     }
 
     #[test]
-    fn different_msg_id_resets_window() {
+    fn overlapping_windows_keep_independent_budgets_and_original_deadlines() {
         let now = Instant::now();
         let mut s = SessionState::new(true, now);
         s.observe("M1", now);
         s.allocate_passive("M1", now);
-        s.observe("M2", now);
+        s.observe("M2", now + Duration::from_secs(1));
+        s.observe("M1", now + Duration::from_secs(2));
         assert_eq!(s.passive_remaining(now), 5);
-        assert!(s.allocate_passive("M1", now).is_none(), "旧 msg_id 不再可用");
-        assert!(s.allocate_passive("M2", now).is_some());
+        assert_eq!(s.allocate_passive("M1", now + Duration::from_secs(3)), Some(2));
+        assert_eq!(s.windows[0].remaining, 3);
+        let later = now + WindowRules::GROUP.ttl;
+        assert!(s.allocate_passive("M1", later).is_none());
+        assert!(s.allocate_passive("M2", later).is_some());
+        for i in 0..MAX_WINDOWS {
+            s.observe(&format!("more-{i}"), later);
+        }
+        assert_eq!(s.windows.len(), MAX_WINDOWS);
+        assert!(s.allocate_passive("M2", later).is_none());
     }
 
     /// 主动配额：每分钟与每日上限都按配置生效，且窗口起点由调用方的 `now` 决定。
@@ -710,6 +769,52 @@ mod tests {
         assert_eq!(calls[1].msg_seq, Some(2), "同一 msg_id 下 msg_seq 必须递增");
     }
 
+    #[tokio::test]
+    async fn event_credential_does_not_consume_active_quota() {
+        let api = ScriptedApi::new((0..21).map(|_| Ok(SendResult::default())).collect());
+        let mut states = HashMap::new();
+        for i in 0..21 {
+            let req = SendRequest::text(Target::group("G1"), "ok").responding_to_event(format!("E{i}"));
+            handle_send(&api, &mut states, "group:G1", req).await.unwrap();
+        }
+        assert_eq!(states["group:G1"].quota().remaining_this_minute(), 20);
+        assert!(api.calls().iter().all(|m| m.event_id.is_some() && m.msg_id.is_none()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_queue_never_sends_and_inflight_outcome_is_unknown() {
+        struct BlockFirst(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl SendApi for BlockFirst {
+            async fn send_message(&self, _: &Target, _: &OutMessage) -> Result<SendResult, ApiError> {
+                if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(SendResult::default())
+            }
+        }
+        let api = Arc::new(BlockFirst(0.into()));
+        let reg = SessionRegistry::new(api.clone(), 1, 4, Duration::from_secs(2));
+        let send = || reg.send(SendRequest::text(Target::group("G"), "test"));
+        let (first, second) = tokio::join!(send(), send());
+        assert!(matches!(first, Err(CoreError::DeliveryUnknown)));
+        assert!(matches!(second, Err(CoreError::Canceled)));
+        send().await.unwrap();
+        assert_eq!(api.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn server_expiry_invalidates_only_the_rejected_window() {
+        let api = ScriptedApi::new(vec![Err(passive_expired()), Ok(SendResult::default())]);
+        let mut states = state_with_window("g");
+        states.get_mut("g").unwrap().observe("M2", Instant::now());
+        let request = SendRequest::text(Target::group("G"), "ok").replying_to("M1");
+        handle_send(&api, &mut states, "g", request).await.unwrap();
+        let state = states.get_mut("g").unwrap();
+        assert!(state.allocate_passive("M1", Instant::now()).is_none());
+        assert!(state.allocate_passive("M2", Instant::now()).is_some());
+    }
+
     /// 发送策略：只有「服务端判被动过期」（40034005）才重试一次，且重试要改成
     /// 不带凭证的主动消息；配额不足时一次请求都不发；其它失败原样返回、不重试。
     #[tokio::test]
@@ -773,4 +878,3 @@ mod tests {
         assert_eq!(api.call_count(), 0, "配额不足时一次请求都不该发出");
     }
 }
-

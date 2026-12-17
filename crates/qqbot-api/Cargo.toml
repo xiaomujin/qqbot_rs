@@ -2,6 +2,7 @@
 name = "qqbot-api"
 description = "QQ 官方 API v2 协议类型与 HTTP 客户端"
 version.workspace = true
+rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
 

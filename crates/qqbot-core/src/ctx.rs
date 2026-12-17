@@ -51,6 +51,11 @@ impl Services {
         self.bot_name.read().map(|n| n.clone()).unwrap_or_else(|_| "qqbot".to_string())
     }
 
+    /// 进程内渲染指标快照，不暴露渲染队列或发送入口。
+    pub fn render_stats(&self) -> qqbot_render::RenderStats {
+        self.render.stats()
+    }
+
     pub fn set_bot_name(&self, name: impl Into<String>) {
         if let Ok(mut guard) = self.bot_name.write() {
             *guard = name.into();
@@ -104,6 +109,8 @@ pub struct Ctx {
     pub target: Target,
     /// 这条消息的回复句柄。凭证在构造时就已挂上，插件不必（也不能）再补。
     pub reply: Reply,
+    pub(crate) commands: crate::CommandIndex,
+    created_at: i64,
     /// 命令文本：任意位置的 `<@openid>` 都当空白（见 `MessageEvent::plain_text`）。
     ///
     /// 在这里算一次、全链路共用：路由匹配、`args` / `rest`、日志、入库都读它。
@@ -120,7 +127,23 @@ impl Ctx {
         let content = message.plain_text().to_string();
         let args = content.split_whitespace().skip(1).map(str::to_string).collect();
         let reply = Reply::for_message(services.clone(), target.clone(), message.id.clone());
-        Some(Self { services, message, target, reply, content, args })
+        let created_at = crate::dispatch::event_unix(&message);
+        Some(Self { services, message, target, reply, commands: Default::default(), created_at, content, args })
+    }
+
+    /// 当前会话中已注册的命令，用于语料过滤和新资源关键词检查。
+    pub fn is_command(&self, text: &str) -> bool {
+        self.commands.matches(self.is_group(), text)
+    }
+
+    /// 可克隆到分词线程，避免在异步线程扫描整批历史记录。
+    pub fn commands(&self) -> &crate::CommandIndex {
+        &self.commands
+    }
+
+    /// 入库与内存统计共用的事件 Unix 秒，已处理缺失和异常时间戳。
+    pub fn created_at(&self) -> i64 {
+        self.created_at
     }
 
     /// 去掉首尾空白、且把任意位置的 `<@openid>` 当空白后的全文。

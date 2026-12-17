@@ -6,14 +6,14 @@ use qqbot_api::{ApiClient, Target};
 
 use crate::error::MediaError;
 
-/// 秒传判据：文件前 10002432 字节（约 9.54MB）的 MD5。官方文档明确给出该常量。
+/// 预上传字段 `md5_10m` 的前缀长度，由官方协议指定。
 pub const MD5_10M_LEN: usize = 10_002_432;
 
 /// 默认分片大小（官方默认 5MB）。
 const DEFAULT_BLOCK_SIZE: usize = 5 * 1024 * 1024;
 
 /// 富媒体业务类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileType {
     Image,
     Video,
@@ -56,6 +56,29 @@ impl FileType {
     }
 }
 
+/// 预上传的前缀校验值无法区分长度相同、尾部不同的文件。复用协议要算的完整摘要，
+/// 同时保留上传场景、类型和文件名，避免命中另一种格式或名称的素材。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FileInfoKey {
+    scene: &'static str,
+    file_type: FileType,
+    file_name: String,
+    size: usize,
+    sha1: String,
+}
+
+impl FileInfoKey {
+    fn new(target: &Target, file_type: FileType, file_name: &str, bytes: &[u8]) -> Self {
+        Self {
+            scene: target.scene(),
+            file_type,
+            file_name: file_name.to_string(),
+            size: bytes.len(),
+            sha1: sha1_hex(bytes),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct CachedFileInfo {
     file_info: String,
@@ -72,13 +95,13 @@ impl CachedFileInfo {
 ///
 /// 三个关键点：
 /// 1. **分片上传**：本地内存中的图片无需公网 URL，直接走 prepare → PUT → part_finish → merge
-/// 2. **秒传**：以 `md5_10m` + 长度 + 场景 为 key 缓存 `file_info`
+/// 2. **秒传**：按完整内容摘要、长度和上传语义缓存 `file_info`
 /// 3. **场景隔离**：单聊与群聊的上传接口不互通，缓存 key 必须带 scene
 #[derive(Clone)]
 pub struct MediaUploader {
     api: ApiClient,
     http: reqwest::Client,
-    cache: Cache<String, Arc<CachedFileInfo>>,
+    cache: Cache<FileInfoKey, Arc<CachedFileInfo>>,
     /// `file_info` 缓存上限，避免用过期凭证发送失败。
     file_info_ttl: Duration,
 }
@@ -126,11 +149,7 @@ impl MediaUploader {
             return Err(MediaError::Empty);
         }
 
-        let md5 = md5_hex(bytes);
-        let sha1 = sha1_hex(bytes);
-        let md5_10m = md5_hex(&bytes[..bytes.len().min(MD5_10M_LEN)]);
-        let key = format!("{}:{}:{}", target.scene(), md5_10m, bytes.len());
-
+        let key = FileInfoKey::new(target, file_type, file_name, bytes);
         if let Some(hit) = self.cache.get(&key) {
             if hit.valid() {
                 metrics::counter!("qqbot_media_cache_total", "result" => "hit").increment(1);
@@ -141,13 +160,16 @@ impl MediaUploader {
         }
         metrics::counter!("qqbot_media_cache_total", "result" => "miss").increment(1);
 
+        // 命中本地缓存时省掉两次 MD5。小文件的前缀即全文，只算一次。
+        let md5 = md5_hex(bytes);
+        let prefix = (bytes.len() > MD5_10M_LEN).then(|| md5_hex(&bytes[..MD5_10M_LEN]));
         let prepare_body = serde_json::json!({
             "file_type": file_type.as_u8(),
             "file_size": bytes.len().to_string(),
             "file_name": file_name,
             "md5": md5,
-            "sha1": sha1,
-            "md5_10m": md5_10m,
+            "sha1": key.sha1,
+            "md5_10m": prefix.as_ref().unwrap_or(&md5),
         });
 
         let prepared = self.api.upload_prepare(target, &prepare_body).await?;
@@ -345,7 +367,7 @@ mod tests {
         }
     }
 
-    /// MD5 / SHA1 与公认向量逐字节一致；秒传用的 MD5 只取前 `MD5_10M_LEN` 字节。
+    /// MD5 / SHA1 与公认向量逐字节一致；预上传的前缀 MD5 只取前 `MD5_10M_LEN` 字节。
     #[test]
     fn hash_helpers_match_known_vectors() {
         assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
@@ -359,6 +381,22 @@ mod tests {
         let full = md5_hex(&data);
         let head = md5_hex(&data[..MD5_10M_LEN]);
         assert_ne!(full, head, "第 10002433 字节起的差异，前缀窗口里看不到");
+    }
+
+    #[test]
+    fn cache_checks_whole_file_and_upload_semantics() {
+        let group = Target::group("G");
+        let mut data = vec![0; MD5_10M_LEN + 1];
+        let original = FileInfoKey::new(&group, FileType::Video, "a.mp4", &data);
+        data[MD5_10M_LEN] = 1;
+        assert_ne!(original, FileInfoKey::new(&group, FileType::Video, "a.mp4", &data));
+
+        let key = |target: &Target, ty, name: &str| FileInfoKey::new(target, ty, name, b"file");
+        let image = key(&group, FileType::Image, "a.png");
+        assert_eq!(image, key(&group, FileType::Image, "a.png"));
+        assert_ne!(image, key(&group, FileType::File, "a.png"));
+        assert_ne!(image, key(&group, FileType::Image, "b.png"));
+        assert_ne!(image, key(&Target::c2c("U"), FileType::Image, "a.png"));
     }
 
     /// 分片步长按服务端给的 `block_size` 排布，服务端没给就用全局块大小；

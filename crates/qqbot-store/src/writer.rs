@@ -5,8 +5,7 @@
 //! 真正的 SQLite 事务提交全部发生在独立的 OS 线程上。
 //!
 //! 需要「确定的时刻」时用 `flush()`：它是走**同一条队列**的屏障，
-//! 返回即表示此前入队的记录都已提交；**提交失败会把错误带回来**，
-//! 不会用一句 `Ok` 掩盖「这一批已经丢了」。热路径不用它。
+//! 报告上次确认以来的所有提交失败，包括先于屏障的自动提交。热路径不用它。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -37,12 +36,15 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// 而 flush 承诺的是「**此前**已入队的写入都已提交」。
 enum WriteMsg {
     Record(NewMessage),
-    /// 收到它的写线程先把已攒的记录提交，再通过 oneshot 应答。
-    ///
-    /// 应答里带 `Result`：提交失败时**必须**让调用方知道。原来固定回 `Ok(())`，
-    /// 于是一次 SQL 失败（本批最多 512 条）只留下一条 warn 日志，
-    /// 而 `flush()` 的调用方以为「此前入队的都已提交」。
-    Flush(oneshot::Sender<Result<(), String>>),
+    /// 写线程先提交缓冲区，再返回截至该屏障的最后一次失败快照。
+    Flush(oneshot::Sender<Option<WriteFailure>>),
+}
+
+/// 只保存累计行数和最近一次原因，长期没有屏障也不会积压错误列表。
+#[derive(Clone)]
+struct WriteFailure {
+    total_rows: u64,
+    cause: Arc<str>,
 }
 
 /// 写入侧计数器，用于观测丢弃率。
@@ -63,6 +65,7 @@ pub struct WriteStats {
 
 pub struct WriteHandle {
     tx: SyncSender<WriteMsg>,
+    reported_failures: AtomicU64,
     pub stats: Arc<WriteStats>,
 }
 
@@ -82,7 +85,7 @@ impl WriteHandle {
             // 线程创建失败是**环境/资源**问题（EAGAIN、线程数上限），不是代码 bug。
             // 上报给调用方走降级路径，而不是 panic 掉整个机器人。
             .context("启动存储写线程失败")?;
-        Ok(Self { tx, stats })
+        Ok(Self { tx, stats, reported_failures: AtomicU64::new(0) })
     }
 
     /// 非阻塞投递。队列满时**丢弃并计数**，绝不阻塞调用方。
@@ -104,7 +107,7 @@ impl WriteHandle {
         }
     }
 
-    /// flush 屏障：返回表示「**此前**已入队的写入都已提交」，之后的写入不保证。
+    /// 报告调用开始时尚未确认、且位于本屏障之前的提交失败。
     ///
     /// 存在的理由是测试与运维工具都需要一个确定的时刻 —— 在此之前，
     /// 「写入什么时候落盘」只能靠 sleep 猜 `flush_interval`（猜短了假失败、
@@ -118,6 +121,7 @@ impl WriteHandle {
     /// 让出 1ms 而不是 `yield_now()`：写线程是**独立 OS 线程**，`yield_now` 只是把
     /// 当前任务放回 runtime 队列，队列持续满载时它会变成跑满整个超时的忙等。
     pub async fn flush(&self) -> Result<()> {
+        let reported = self.reported_failures.load(Ordering::Relaxed);
         let (ack, rx) = oneshot::channel();
         let mut pending = WriteMsg::Flush(ack);
         let deadline = Instant::now() + FLUSH_TIMEOUT;
@@ -141,9 +145,14 @@ impl WriteHandle {
 
         let left = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(left, rx).await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            // 写线程明确报告「这一批没进去」—— 屏障不能假装成功。
-            Ok(Ok(Err(err))) => anyhow::bail!("存储写入失败：{err}"),
+            Ok(Ok(Some(failure))) if failure.total_rows > reported => {
+                // oneshot 发送成功后接收方仍可能被取消。只在实际收到结果后确认，
+                // 且并发屏障乱序返回时，较旧的快照不能让已确认行数倒退。
+                self.reported_failures.fetch_max(failure.total_rows, Ordering::Relaxed);
+                let rows = failure.total_rows - reported;
+                anyhow::bail!("存储写入失败：{rows} 行，最近一次错误：{}", failure.cause)
+            }
+            Ok(Ok(_)) => Ok(()),
             // oneshot 发送端被丢弃：写线程在提交之前退出了。
             Ok(Err(_)) => anyhow::bail!("存储写线程在确认 flush 之前退出"),
             Err(_) => anyhow::bail!("等待存储写线程 flush 超时（{FLUSH_TIMEOUT:?}）"),
@@ -167,52 +176,40 @@ fn writer_loop(
     // 否则只要消息到达间隔小于 flush_interval，recv_timeout 就永远返回 Ok、
     // 超时分支永不触发，缓冲区会一直攒到 flush_batch 才落盘 ——
     // 崩溃丢失窗口从「一个间隔」被放大到「一整批」（5 msg/s 下约 100 秒）。
-    let mut deadline = Instant::now() + flush_interval;
+    let mut started = Instant::now();
+    let mut last_failure = None;
 
     loop {
-        // 到期就提交。放在循环开头统一处理，超时分支因此无需重复逻辑。
-        //
-        // 定时路径刻意丢掉 flush 的返回值：这里**没有**调用方可以告知，
-        // 而失败已经由 flush 自己 warn + 计数（failed_rows）。
-        // 有调用方的那条路径是下面的屏障分支，它必须把错误传出去。
-        if !buf.is_empty() && Instant::now() >= deadline {
-            let _ = flush(&mut conn, &mut buf, &stats);
-            deadline = Instant::now() + flush_interval;
-        }
-
-        let wait = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(wait) {
+        let next = if buf.is_empty() {
+            // 无待提交记录时没有截止时间。继续用过期的 deadline 会空转占满一核。
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            let wait = flush_interval.saturating_sub(started.elapsed());
+            if wait.is_zero() {
+                // 队列持续非空时 recv_timeout(0) 仍能取到记录，必须优先处理到期批次。
+                Err(RecvTimeoutError::Timeout)
+            } else {
+                rx.recv_timeout(wait)
+            }
+        };
+        match next {
             Ok(WriteMsg::Record(msg)) => {
                 // 新批次从第一条消息开始计时。
                 if buf.is_empty() {
-                    deadline = Instant::now() + flush_interval;
+                    started = Instant::now();
                 }
                 buf.push(msg);
                 if buf.len() >= flush_batch {
-                    // 同定时路径：攒满就提交，失败已由 flush 自己记录，无人可告知。
-                    let _ = flush(&mut conn, &mut buf, &stats);
-                    deadline = Instant::now() + flush_interval;
+                    flush(&mut conn, &mut buf, &stats, &mut last_failure);
                 }
             }
             Ok(WriteMsg::Flush(ack)) => {
-                // 屏障：**先提交再应答**。反过来的话，调用方在收到 ack 之后
-                // 立刻查库会查不到自己刚写的东西 —— 屏障就没意义了。
-                // 通道是 FIFO，所以此刻缓冲区里已经包含所有先于它入队的记录。
-                let outcome = if buf.is_empty() {
-                    Ok(())
-                } else {
-                    let outcome = flush(&mut conn, &mut buf, &stats);
-                    deadline = Instant::now() + flush_interval;
-                    outcome
-                };
-                // 调用方可能已经超时放弃（接收端被 drop）—— 不是错误。
-                let _ = ack.send(outcome);
+                flush(&mut conn, &mut buf, &stats, &mut last_failure);
+                let _ = ack.send(last_failure.clone());
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => flush(&mut conn, &mut buf, &stats, &mut last_failure),
             Err(RecvTimeoutError::Disconnected) => {
-                if !buf.is_empty() {
-                    let _ = flush(&mut conn, &mut buf, &stats);
-                }
+                flush(&mut conn, &mut buf, &stats, &mut last_failure);
                 tracing::info!("消息存储写线程退出");
                 return;
             }
@@ -220,12 +217,16 @@ fn writer_loop(
     }
 }
 
-/// 提交一批。返回 `Err` 时**整批都已丢弃**，调用方（屏障）必须把这件事传出去。
+/// 所有提交路径都更新同一份失败快照，后续成功的批次不能覆盖它。
 fn flush(
     conn: &mut Connection,
     buf: &mut Vec<NewMessage>,
     stats: &WriteStats,
-) -> Result<(), String> {
+    last_failure: &mut Option<WriteFailure>,
+) {
+    if buf.is_empty() {
+        return;
+    }
     let started = Instant::now();
     let rows = buf.len();
 
@@ -250,7 +251,7 @@ fn flush(
         tx.commit()
     })();
 
-    let outcome = match result {
+    match result {
         Ok(()) => {
             stats.written.fetch_add(rows as u64, Ordering::Relaxed);
             stats.batches.fetch_add(1, Ordering::Relaxed);
@@ -258,7 +259,6 @@ fn flush(
             metrics::histogram!("qqbot_store_flush_seconds")
                 .record(started.elapsed().as_secs_f64());
             tracing::debug!(rows, elapsed_ms = started.elapsed().as_millis() as u64, "消息已入库");
-            Ok(())
         }
         Err(err) => {
             // 写失败不 panic：丢一批总比整个机器人挂掉好。但**要报出去** ——
@@ -267,9 +267,39 @@ fn flush(
             metrics::counter!("qqbot_store_write_failed_total", "reason" => "sql_error")
                 .increment(rows as u64);
             tracing::warn!(rows, error = %err, "消息批量入库失败，本批丢弃");
-            Err(format!("{err}"))
+            *last_failure = Some(WriteFailure {
+                total_rows: stats.failed_rows.load(Ordering::Relaxed),
+                cause: err.to_string().into(),
+            });
         }
-    };
+    }
     buf.clear();
-    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unconsumed_barrier_response_does_not_clear_failure() {
+        // 空库故意不建表，满批提交必然失败。
+        let writer = WriteHandle::spawn(Connection::open_in_memory().unwrap(), 8, Duration::ZERO, 1).unwrap();
+        writer.record(NewMessage {
+            id: "M".into(), scope: crate::Scope::Group, target_id: "G".into(),
+            sender_id: None, sender_name: None, event_name: "test".into(),
+            content: "测试".into(), raw: None, created_at: 0,
+        });
+        let (cancelled, abandoned) = oneshot::channel();
+        drop(abandoned);
+        writer.tx.try_send(WriteMsg::Flush(cancelled)).unwrap();
+        let (ack, unread) = oneshot::channel();
+        writer.tx.try_send(WriteMsg::Flush(ack)).unwrap();
+        // 下一条 FIFO 应答抵达，证明前一条应答已经发出，但调用方尚未读取。
+        let (ack, next) = oneshot::channel();
+        writer.tx.try_send(WriteMsg::Flush(ack)).unwrap();
+        assert_eq!(next.await.unwrap().unwrap().total_rows, 1);
+        drop(unread);
+        assert!(writer.flush().await.unwrap_err().to_string().contains("1 行"));
+        writer.flush().await.unwrap();
+    }
 }

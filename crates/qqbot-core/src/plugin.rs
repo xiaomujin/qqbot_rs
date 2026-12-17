@@ -190,7 +190,7 @@ pub struct RouteInfo {
 }
 
 /// 注册完成后的命令快照。不持有处理器，避免经插件引用整个路由表。
-/// 隐藏的精确别名仍是命令，通配监听器不参与语料过滤和资源冲突判断。
+/// 隐藏的精确别名仍是命令；通配监听器不参与资源冲突判断。
 #[derive(Default, Clone)]
 pub struct CommandIndex(Arc<[(Scope, Matcher)]>);
 

@@ -18,7 +18,7 @@ Rust workspace 实现的 QQ 官方 API v2 机器人（群聊 / 单聊，不含�
 | MSRV | **1.100**，项目通过 `rust-toolchain.toml` 固定 Rust **1.100.0** 并安装 Clippy |
 | 结构 | 7 个 crate（`crates/*`）+ 根 package（**lib + bin**，`src/`）—— 装配在 lib 里，e2e 才引用得到 |
 | lint 策略 | `unsafe_code = "deny"`、clippy `correctness = "deny"`，**零警告** |
-| 测试基线 | 离线 424 项通过，另有 6 项忽略（含文档示例） |
+| 测试基线 | 离线 426 项通过，另有 6 项忽略（含文档示例） |
 | 运行时依赖 | 无。单静态二进制，不需要 Redis / 外部数据库 / Node / Chromium |
 
 ---

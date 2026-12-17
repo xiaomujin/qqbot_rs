@@ -97,6 +97,12 @@ pub async fn register(
     // 而省掉了「以后新增网络插件时忘记加超时」这类问题。
     let http = http::build_client()?;
 
+    // 词云：同一个实例既负责渲染指令，也共享内存语料。记录器必须排在
+    // 第一条指令之前 —— ping、骰子等提前返回 Consumed 的命令也要恰好记一次。
+    let wordcloud = WordCloudPlugin::with_store(store, cfg.wordcloud_window);
+    // 监听器只记录普通群消息并返回 Next；词云请求留给正式 handler 在收集快照后记录。
+    router.on_listener(Matcher::Any, wordcloud.recorder());
+
     router.on_any(Matcher::Command("ping".into()), PingPlugin);
     // 骰子：三个命令别名 + 一条 `.r` 前缀路由。**它们完全等价** ——
     // 插件内部同时接受 NdM（`3d6`）与区间（`100` / `5 10`）两种记法。
@@ -130,8 +136,8 @@ pub async fn register(
         bili_cfg.store = cfg.resources.as_ref().map(|res| Arc::clone(&res.store));
     }
 
-    // 词云：同一个实例既负责渲染命令，也负责静默累积语料。
-    let wordcloud = WordCloudPlugin::with_store(store, cfg.wordcloud_window);
+    // 词云指令：普通群消息由最前面的记录器收录；这里负责解析、回复，
+    // 并在取完语料快照后补记本次查询自身。
     router.on_any(Matcher::Command("词云".into()), wordcloud.clone());
     // cq-bot 的 8 种组合。**整串精确匹配** —— 全量模式下机器人能看到所有群消息，
     // 用前缀匹配会让「本群今日词云好看吗」这类闲聊也触发一次渲染。
@@ -236,9 +242,6 @@ pub async fn register(
     );
     router.on_any(Matcher::Command("图语".into()), caption.clone());
     router.on_listener(Matcher::Any, caption.clone());
-
-    // 通配监听器：只用于累积语料，不作为用户可见命令出现在帮助里。
-    router.on_listener(Matcher::Any, wordcloud.clone());
 
     // B 站链接：不是命令，是「看到链接就展开」。
     // 用监听器而不是命令路由 —— 帮助里列一条正则没有意义，

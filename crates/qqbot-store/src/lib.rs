@@ -189,8 +189,22 @@ impl MessageStore {
         sender_id: Option<&str>,
         since: i64,
     ) -> Result<Vec<String>> {
+        self.recent_texts_excluding(scope, target_id, sender_id, since, None).await
+    }
+
+    /// 同 [`MessageStore::recent_texts`]，但按消息 id 跳过一条（当前触发查询的消息）。
+    ///
+    /// 只能按主键排除：同正文、同时间戳的历史消息仍属于语料，不能用正文或时间戳去重。
+    pub async fn recent_texts_excluding(
+        &self,
+        scope: Scope,
+        target_id: &str,
+        sender_id: Option<&str>,
+        since: i64,
+        exclude_id: Option<&str>,
+    ) -> Result<Vec<String>> {
         self.reader
-            .recent_texts(scope.as_str(), target_id, sender_id, since)
+            .recent_texts(scope.as_str(), target_id, sender_id, since, exclude_id)
             .await
     }
 

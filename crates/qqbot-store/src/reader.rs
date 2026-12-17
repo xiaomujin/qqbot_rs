@@ -24,6 +24,8 @@ pub enum ReadReq {
         /// `None` 表示不限发送者（本群词云）；`Some` 只看这个人（我的词云）。
         sender_id: Option<String>,
         since: i64,
+        /// 要跳过的当前消息 id；`None` 不跳过任何一条。
+        exclude_id: Option<String>,
         reply: oneshot::Sender<Result<Vec<String>>>,
     },
     PurgeBefore {
@@ -60,6 +62,7 @@ impl ReadHandle {
         target_id: &str,
         sender_id: Option<&str>,
         since: i64,
+        exclude_id: Option<&str>,
     ) -> Result<Vec<String>> {
         let (reply, rx) = oneshot::channel();
         self.dispatch(ReadReq::RecentTexts {
@@ -67,6 +70,7 @@ impl ReadHandle {
             target_id: target_id.to_string(),
             sender_id: sender_id.map(str::to_string),
             since,
+            exclude_id: exclude_id.map(str::to_string),
             reply,
         })?;
         rx.await.context("存储读线程未回复")?
@@ -88,13 +92,14 @@ impl ReadHandle {
 fn reader_loop(conn: Connection, rx: Receiver<ReadReq>) {
     while let Ok(req) = rx.recv() {
         match req {
-            ReadReq::RecentTexts { scope, target_id, sender_id, since, reply } => {
+            ReadReq::RecentTexts { scope, target_id, sender_id, since, exclude_id, reply } => {
                 let _ = reply.send(recent_texts(
                     &conn,
                     &scope,
                     &target_id,
                     sender_id.as_deref(),
                     since,
+                    exclude_id.as_deref(),
                 ));
             }
             ReadReq::PurgeBefore { cutoff, reply } => {
@@ -112,12 +117,15 @@ fn reader_loop(conn: Connection, rx: Receiver<ReadReq>) {
 ///
 /// 词云只需要「最近的一段语料」，因此同时受行数与总字符数两道限制 ——
 /// 两道限制都由本函数自己施加，调用方不必（也不该）传上限进来。
+///
+/// `exclude_id` 只按消息主键跳过当前触发查询的那一条；同正文、同时间戳的历史消息保留。
 fn recent_texts(
     conn: &Connection,
     scope: &str,
     target_id: &str,
     sender_id: Option<&str>,
     since: i64,
+    exclude_id: Option<&str>,
 ) -> Result<Vec<String>> {
     let limit = MAX_TEXT_ROWS as i64;
     // `?4 IS NULL OR sender_id = ?4`：同一个参数既表达「不限发送者」（本群词云）
@@ -126,12 +134,13 @@ fn recent_texts(
         "SELECT content FROM messages
           WHERE scope = ?1 AND target_id = ?2 AND created_at >= ?3 AND content <> ''
             AND (?4 IS NULL OR sender_id = ?4)
+            AND (?5 IS NULL OR id <> ?5)
           ORDER BY created_at DESC
-          LIMIT ?5",
+          LIMIT ?6",
     )?;
 
     let rows = stmt.query_map(
-        rusqlite::params![scope, target_id, since, sender_id, limit],
+        rusqlite::params![scope, target_id, since, sender_id, exclude_id, limit],
         |r| r.get::<_, String>(0),
     )?;
 

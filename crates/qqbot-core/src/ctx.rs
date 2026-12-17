@@ -131,12 +131,12 @@ impl Ctx {
         Some(Self { services, message, target, reply, commands: Default::default(), created_at, content, args })
     }
 
-    /// 当前会话中已注册的命令，用于语料过滤和新资源关键词检查。
+    /// 当前会话中已注册的命令，用于新资源关键词检查（避免与指令重名）。
     pub fn is_command(&self, text: &str) -> bool {
         self.commands.matches(self.is_group(), text)
     }
 
-    /// 可克隆到分词线程，避免在异步线程扫描整批历史记录。
+    /// 当前会话已注册命令的只读快照；供资源关键词检查等只读判断使用。
     pub fn commands(&self) -> &crate::CommandIndex {
         &self.commands
     }

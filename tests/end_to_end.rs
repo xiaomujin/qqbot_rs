@@ -647,6 +647,17 @@ async fn feed(dispatcher: &Arc<Dispatcher>, name: &str, payload: &str) {
         .expect("事件处理超时");
 }
 
+/// 群文本消息事件：固定发送者 U1 / 小明，供两条内存词云用例复用。
+fn group_text(id: &str, content: &str, group: &str) -> String {
+    json!({
+        "id": id,
+        "author": {"member_openid": "U1", "username": "小明"},
+        "content": content,
+        "group_openid": group,
+    })
+    .to_string()
+}
+
 /// 取某个群**最后一条**回复（解析成 JSON）。
 ///
 /// 顺序敏感的断言用它：同一个群可能先后收到「刷新回执」与「查询结果」，
@@ -876,6 +887,50 @@ async fn wordcloud_command_renders_uploads_and_sends_image() {
     assert_eq!(last["media"]["file_info"], "MOCK_FILE_INFO");
     assert_eq!(last["msg_id"], "WC_2");
     assert_eq!(last["msg_seq"], 2, "同一会话 msg_seq 应持续递增");
+}
+
+/// 内存语料也计入先前会被命令处理器消费的指令：ping / 帮助 / 骰子 凑够 3 个词后，
+/// 「我的今日词云」应出图且只出一张。
+#[tokio::test]
+async fn memory_corpus_counts_consumed_commands_and_renders_mine_once() {
+    let mock = MockServer::start().await;
+    let dispatcher = build_stack(&mock).await;
+    for (i, text) in ["ping", "帮助", "骰子"].iter().enumerate() {
+        feed(&dispatcher, "GROUP_MESSAGE_CREATE", &group_text(&format!("M_{i}"), text, "GW")).await;
+    }
+    feed(&dispatcher, "GROUP_MESSAGE_CREATE", &group_text("M_CLOUD", "我的今日词云", "GW")).await;
+
+    let last = last_message(&mock, "GW");
+    assert_eq!(last["msg_id"], "M_CLOUD");
+    assert_eq!(last["msg_type"], 7, "纯指令内存语料应渲染词云图: {last}");
+    // 三条指令各一条回复 + 词云一条图片；多了说明同一查询出了多次图。
+    assert_eq!(mock.all(|h| h.path == "/v2/groups/GW/messages").len(), 4);
+    assert_eq!(mock.all(|h| h.path == "/v2/groups/GW/upload_prepare").len(), 1);
+}
+
+/// 本次查询不计入本次统计（只看到已有 2 条）；这条查询从下一次统计起作为历史指令计入。
+#[tokio::test]
+async fn wordcloud_query_counts_only_from_the_next_statistic() {
+    let mock = MockServer::start().await;
+    let dispatcher = build_stack(&mock).await;
+    // 只有两个不同的词；若本次查询被提前算进语料，「今日」会凑成第三个词而直接出图。
+    for (i, text) in ["ping", "帮助"].iter().enumerate() {
+        feed(&dispatcher, "GROUP_MESSAGE_CREATE", &group_text(&format!("Q_{i}"), text, "GW2")).await;
+    }
+    feed(&dispatcher, "GROUP_MESSAGE_CREATE", &group_text("Q_FIRST", "我的今日词云", "GW2")).await;
+    let first = last_message(&mock, "GW2");
+    assert_eq!(first["msg_type"], 2, "语料不足应回文字提示: {first}");
+    let md = first["markdown"]["content"].as_str().unwrap_or_default();
+    assert!(md.contains("已收集 2 条"), "本次查询不能算进本次统计: {md}");
+    assert!(md.contains("小明 的今日词云"), "标题应带查询者与时间窗: {md}");
+
+    // 再查一次：上一条词云指令已进入语料，补上第三个词后出图。
+    feed(&dispatcher, "GROUP_MESSAGE_CREATE", &group_text("Q_SECOND", "我的今日词云", "GW2")).await;
+    let second = last_message(&mock, "GW2");
+    assert_eq!(second["msg_id"], "Q_SECOND");
+    assert_eq!(second["msg_type"], 7, "历史词云指令应计入下一次统计并出图: {second}");
+    // 两条指令回复 + 提示 + 图片恰好 4 条；不应额外再出一张图。
+    assert_eq!(mock.all(|h| h.path == "/v2/groups/GW2/messages").len(), 4);
 }
 
 #[tokio::test]
@@ -1165,15 +1220,16 @@ async fn resource_keywords_respect_scope_and_fall_through() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 用真实路由表验证词云与收录能识别前缀、正则和隐藏命令，不把闲聊当命令。
+/// 纯指令持久化语料（含参数、前缀别名与历史词云查询）也应计入词云并出图；
+/// 资源关键词仍不得占用已注册命令名。
 #[tokio::test]
-async fn registered_commands_are_excluded_from_corpus_and_resource_names() {
+async fn pure_command_corpus_renders_wordcloud_and_commands_stay_reserved() {
     let mock = MockServer::start().await;
     let dir = resource_dir("command-index");
     let app = build_resource_app(&mock, &dir).await;
     let store = app.store.as_ref().unwrap();
-    // 只留一个词，确保走样本不足提示，以实际样本条数验证过滤。
-    for (n, text) in ["词云", "骰子 3d6", "跳蚤m4a1", ".r 100", "BA 名字", "三角洲一图流", "大家"].iter().enumerate() {
+    // 不掺闲聊，全是已注册指令：带参数的骰子 / 跳蚤 / .r / BA、前缀别名与历史词云查询。
+    for (n, text) in ["ping", "骰子 3d6", "跳蚤 m4a1", ".r 100", "BA 名字", "三角洲一图流", "本群今日词云", "我的今日词云"].iter().enumerate() {
         store.record(qqbot_store::NewMessage {
             id: format!("seed_{n}"), target_id: "G".into(), scope: Scope::Group,
             sender_id: None, sender_name: None, event_name: "GROUP_MESSAGE_CREATE".into(),
@@ -1184,7 +1240,8 @@ async fn registered_commands_are_excluded_from_corpus_and_resource_names() {
     feed(&app.dispatcher, "GROUP_MESSAGE_CREATE",
         r#"{"id":"cloud","author":{"member_openid":"U"},"content":"词云","group_openid":"G"}"#).await;
     let cloud = last_message(&mock, "G");
-    assert!(cloud["markdown"]["content"].as_str().unwrap_or_default().contains("已收集 1 条"), "{cloud}");
+    assert_eq!(cloud["msg_type"], 7, "纯指令持久化语料应触发词云出图: {cloud}");
+    assert!(cloud["media"]["file_info"].is_string(), "词云图片应带上传后的 file_info: {cloud}");
     feed(&app.dispatcher, "GROUP_MESSAGE_CREATE",
         r#"{"id":"reserve","author":{"member_openid":"U","member_role":"admin"},"content":"收录 跳蚤m4a1","group_openid":"G"}"#).await;
     let result = last_message(&mock, "G");

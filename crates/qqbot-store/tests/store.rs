@@ -396,4 +396,14 @@ async fn recent_texts_can_filter_by_sender() {
         .await
         .unwrap();
     assert!(stranger.is_empty(), "不该把别人的话算成他的");
+
+    // 按消息 id 只跳过当前这一条；独立群 G2 里同秒同文的历史消息必须保留。
+    let ts = now_unix();
+    for id in ["M_CUR", "M_OLD"] {
+        store.record(msg(id, Scope::Group, "G2", "同一句话", ts));
+    }
+    store.flush().await.unwrap();
+    let kept = store.recent_texts_excluding(Scope::Group, "G2", None, 0, Some("M_CUR")).await.unwrap();
+    assert_eq!(kept, vec!["同一句话"], "同秒同文的历史消息不能被连坐排除");
+    assert_eq!(store.recent_texts(Scope::Group, "G2", None, 0).await.unwrap().len(), 2);
 }

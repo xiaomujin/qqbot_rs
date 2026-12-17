@@ -78,10 +78,8 @@ impl History {
 
 /// 词云插件。
 ///
-/// 一个 Handler 承担两个职责：
-///
-/// - 命令「词云」→ 渲染并发送图片
-/// - 其余消息 → 静默累积语料，返回 [Handled::Next] 不打断责任链
+/// 正式指令 handler：解析词云命令、渲染并发送图片。普通群消息由共享同一份
+/// 内存仓库的 `WordCloudRecorder` 记录；本次查询自身在取完语料快照后由本 handler 补记。
 #[derive(Clone)]
 pub struct WordCloudPlugin {
     /// 长期语料来源。`None` 时退化为进程内内存语料。
@@ -171,6 +169,13 @@ impl WordCloudPlugin {
         history.record(key, sample, self.limit);
     }
 
+    /// 构造共享同一份内存语料的记录器。
+    ///
+    /// 注册时必须排在第一条指令之前：提前返回 `Consumed` 的命令也要被记录。
+    pub(crate) fn recorder(&self) -> WordCloudRecorder {
+        WordCloudRecorder(self.clone())
+    }
+
     #[cfg(test)]
     fn record(&self, key: &str, text: &str) {
         self.record_at(key, text, None, now_unix());
@@ -217,7 +222,11 @@ impl WordCloudPlugin {
             }
         };
         let stored = match &self.store {
-            Some(store) => Some(store.recent_texts(scope, ctx.target.id(), sender, since).await),
+            Some(store) => Some(
+                store
+                    .recent_texts_excluding(scope, ctx.target.id(), sender, since, Some(ctx.message_id()))
+                    .await,
+            ),
             None => None,
         };
         self.select_texts(&key, sender, since, stored)
@@ -225,15 +234,12 @@ impl WordCloudPlugin {
 
     /// 统计该会话的词频。返回 (词表, 语料条数)。
     pub async fn collect(&self, ctx: &Ctx, cmd: Command) -> (Vec<WordItem>, usize) {
-        let mut texts = self.gather(ctx, cmd).await;
-        let commands = ctx.commands().clone();
-        let is_group = ctx.is_group();
+        let texts = self.gather(ctx, cmd).await;
 
         // 分词是纯 CPU 活，扔到 blocking 线程池，别占住异步运行时。
         let jieba = Arc::clone(&self.jieba);
         let (counts, samples) = tokio::task::spawn_blocking(move || {
-            // 正则匹配与分词一起移出异步工作线程，两个语料来源使用同一套规则。
-            texts.retain(|text| !commands.matches(is_group, text));
+            // 历史指令与闲聊使用同一套分词、停用词规则。
             (count_words(&jieba, &texts), texts.len())
         })
             .await
@@ -242,7 +248,7 @@ impl WordCloudPlugin {
         (rank(counts), samples)
     }
 
-    /// 同步查看原始内存语料。实际命令由 collect 按场景过滤。
+    /// 同步查看原始内存语料。
     pub fn collect_memory(&self, key: &str) -> Vec<WordItem> {
         let texts = self.select_texts(key, None, i64::MIN, None);
         rank(count_words(&self.jieba, &texts))
@@ -293,47 +299,67 @@ impl Default for WordCloudPlugin {
 #[async_trait]
 impl Handler for WordCloudPlugin {
     async fn handle(&self, ctx: &Ctx) -> Handled {
-        let key = ctx.target.key();
-
-        // 分支一：词云命令
-        if let Some(cmd) = parse_command(ctx.content()) {
-            let title = command_title(cmd, ctx.sender_name());
-            let (words, samples) = self.collect(ctx, cmd).await;
-            if words.len() < MIN_DISTINCT {
-                // 默认机器人只能收到 **@ 它** 的消息；群主开启「接收所有消息」后
-                // 会额外推送 GROUP_MESSAGE_CREATE（全量模式），语料随日常聊天累积。
-                // 两种情况都要给出可操作的指引。
-                let msg = format!(
-                    "「{title}」的样本还太少（已收集 {samples} 条，需要至少 {MIN_DISTINCT} 个不同的词）。\n\n群里多聊几句即可；若群主没有开启「接收所有消息」，则需要 **@ 我** 说几句自然语言。"
-                );
-                let _ = ctx.reply.markdown(msg).await;
-                return Handled::Consumed;
-            }
-
-            let svg = build_wordcloud_svg(&words, 900, 640, &title);
-            tracing::info!(words = words.len(), "渲染词云");
-            if let Err(err) = ctx.reply.svg(svg).await {
-                tracing::warn!(
-                    error = %err,
-                    hint = err.hint().unwrap_or("-"),
-                    "词云发送失败（渲染 / 上传 / 发送三阶段中的某一环）"
-                );
-            }
+        // 只处理正式的词云指令；普通群消息的语料由 WordCloudRecorder 记录。
+        let Some(cmd) = parse_command(ctx.content()) else {
+            return Handled::Next;
+        };
+        let title = command_title(cmd, ctx.sender_name());
+        let (words, samples) = self.collect(ctx, cmd).await;
+        // 本次查询在取完快照后才记入内存：从下一次统计开始生效，空群不能靠
+        // 这一句「词云」自己凑出词来。样本不足的请求同样计入。
+        if ctx.is_group() {
+            self.record_at(&ctx.target.key(), ctx.content(), ctx.sender_openid(), ctx.created_at());
+        }
+        if words.len() < MIN_DISTINCT {
+            // 默认机器人只能收到 **@ 它** 的消息；群主开启「接收所有消息」后
+            // 会额外推送 GROUP_MESSAGE_CREATE（全量模式），语料随日常聊天累积。
+            // 两种情况都要给出可操作的指引。
+            let msg = format!(
+                "「{title}」的样本还太少（已收集 {samples} 条，需要至少 {MIN_DISTINCT} 个不同的词）。\n\n群里多聊几句即可；若群主没有开启「接收所有消息」，则需要 **@ 我** 说几句自然语言。"
+            );
+            let _ = ctx.reply.markdown(msg).await;
             return Handled::Consumed;
         }
 
-        // 分支二：静默累积语料（只收群聊，且跳过明显是命令的短消息）
-        if ctx.is_group() {
-            let text = ctx.content();
-            if text.chars().count() >= 2 && !text.starts_with('/') && !text.starts_with('／') {
-                self.record_at(&key, text, ctx.sender_openid(), ctx.created_at());
-            }
+        let svg = build_wordcloud_svg(&words, 900, 640, &title);
+        tracing::info!(words = words.len(), "渲染词云");
+        if let Err(err) = ctx.reply.svg(svg).await {
+            tracing::warn!(
+                error = %err,
+                hint = err.hint().unwrap_or("-"),
+                "词云发送失败（渲染 / 上传 / 发送三阶段中的某一环）"
+            );
+        }
+        Handled::Consumed
+    }
+
+    fn name(&self) -> &'static str {
+        "词云"
+    }
+}
+
+/// 语料记录器：包装词云插件并共享同一份内存语料，始终返回 [`Handled::Next`]。
+///
+/// 必须挂在路由链最前面，ping、骰子等提前消费的命令才能也恰好被记录一次。
+/// 只记录群聊的普通消息；词云请求留给正式 handler 在收集快照之后记录一次，
+/// 这样本次查询不会把自己算进本次统计。
+#[derive(Clone)]
+pub(crate) struct WordCloudRecorder(WordCloudPlugin);
+
+#[async_trait]
+impl Handler for WordCloudRecorder {
+    async fn handle(&self, ctx: &Ctx) -> Handled {
+        let text = ctx.content();
+        // 先用结尾判断挡掉绝大多数消息，只有疑似词云指令才需要完整解析。
+        let is_wordcloud_request = text.ends_with("词云") && parse_command(text).is_some();
+        if ctx.is_group() && !text.is_empty() && !is_wordcloud_request {
+            self.0.record_at(&ctx.target.key(), text, ctx.sender_openid(), ctx.created_at());
         }
         Handled::Next
     }
 
     fn name(&self) -> &'static str {
-        "词云"
+        "词云语料"
     }
 }
 

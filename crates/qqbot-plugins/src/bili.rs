@@ -7,6 +7,10 @@
 //!
 //! 从 cq-bot 的 `BLPlugin` 迁移。源项目同时处理动态 / 专栏，但那两个靠
 //! Chromium 截图，归 C2（需要先写 resvg 模板）；这里只做视频卡片。
+//!
+//! 入口有四种：正文链接、可跳转图文卡片的 `jump_url`、不带链接的 B 站小程序卡片，
+//! 以及用户点选同名候选后发出的纯 BV 号。小程序卡片只能用标题搜索反查：
+//! 标题精确且候选唯一时直接展开，同名多个时发作者列表让用户点选；搜不到不会猜。
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -16,8 +20,11 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use qqbot_core::{CoreError, Ctx, Handled, Handler};
 use qqbot_store::ResourceStore;
+use reqwest::header::{ACCEPT, COOKIE, REFERER, SET_COOKIE, USER_AGENT};
 use serde::Deserialize;
 
+use crate::http::{self, FetchError};
+use crate::task::cmd_input;
 use crate::timewin::{format_datetime, SHANGHAI_OFFSET};
 
 /// 同一个会话里同一稿件多久之内不重复发卡片。
@@ -26,6 +33,27 @@ use crate::timewin::{format_datetime, SHANGHAI_OFFSET};
 const DEDUP_TTL: Duration = Duration::from_secs(300);
 /// 在途和已发的卡片共用一个上限，满时只淘汰已完成的最老记录。
 const DEDUP_MAX_CARDS: usize = 2048;
+/// 匿名搜索 Cookie 的复用时间。到期后下一次搜索前重新取一次。
+const COOKIE_TTL: Duration = Duration::from_secs(30 * 60);
+/// 同名候选最多列几条。沿用跳蚤 / 弹药的列表上限：十条在手机上约一屏，
+/// 再多既不便于选择，也会让 Markdown 消息逼近长度上限。
+const SEARCH_CHOICE_LIMIT: usize = 10;
+/// 官方要求 `qqbot-cmd-input` 的 `text` / `show` 属性各自不超过 100 个字符。
+const CMD_INPUT_ATTR_LIMIT: usize = 100;
+const UNKNOWN_AUTHOR: &str = "作者未知";
+/// 搜索与匿名 Cookie 请求模拟浏览器：2026-12 探测时自报 `qqbot-rs` 的请求遇到过 412，
+/// 而普通 UA 也不能保证不被风控，仍须依赖 Cookie 刷新与一次重试兜底。
+const BROWSER_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const SEARCH_REFERER: &str = "https://search.bilibili.com/";
+/// 搜索排序用“最新发布”，不用默认的综合排序。
+///
+/// 实测综合排序会把完整标题拆成关键词，前 50 条全是相关搜索而没有一条精确同名；
+/// 同名稿件实际存在，改按最新发布排序后一次就能返回它们。视频搜索不能靠
+/// 综合排序的头部结果判断“有没有同名”。
+const SEARCH_ORDER: &str = "pubdate";
+/// 一页取 50 条，避免标题较长的同名稿件在默认的 20 条里被挤掉。
+const SEARCH_PAGE_SIZE: &str = "50";
 
 /// B 站插件配置。
 // 不派生 Debug：里面的 ResourceStore 没有有意义的 Debug 表示。
@@ -35,6 +63,10 @@ pub struct BiliConfig {
     pub view_api: String,
     /// UP 主信息接口（`uid` 直接拼在后面），用于订阅时校验 UID。
     pub card_api: String,
+    /// 视频搜索接口；查询参数由 `search_videos` 用 `.query()` 编码，不能手工拼标题。
+    pub search_api: String,
+    /// 取匿名 Cookie 的站点地址（B 站主页会下发 `buvid3` / `b_nut`）。
+    pub cookie_api: String,
     /// 订阅表。`None` 表示未启用持久化，订阅命令会给出提示而不是静默失败。
     pub store: Option<Arc<ResourceStore>>,
 }
@@ -44,6 +76,8 @@ impl Default for BiliConfig {
         Self {
             view_api: "https://api.bilibili.com/x/web-interface/view?bvid=".into(),
             card_api: "https://api.bilibili.com/x/web-interface/card?mid=".into(),
+            search_api: "https://api.bilibili.com/x/web-interface/search/type".into(),
+            cookie_api: "https://www.bilibili.com/".into(),
             store: None,
         }
     }
@@ -90,6 +124,39 @@ struct BiliResponse {
 }
 
 #[derive(Debug, Deserialize)]
+struct SearchResponse {
+    #[serde(default)]
+    code: i64,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    data: Option<SearchData>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SearchData {
+    #[serde(default)]
+    result: Option<Vec<SearchVideo>>,
+}
+
+/// 搜索接口里实际参与选号的字段；其余字段 serde 会忽略。
+#[derive(Debug, Clone, Default, Deserialize)]
+struct SearchVideo {
+    /// B 站把视频类型放在 JSON 的 `type` 字段里。
+    #[serde(rename = "type", default)]
+    kind: String,
+    /// 作者昵称，只用于同名候选列表里给用户辨认，不参与稿件匹配。
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    bvid: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    pic: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct BiliVideo {
     #[serde(default)]
     pub bvid: String,
@@ -129,6 +196,267 @@ pub struct BiliStat {
     pub reply: i64,
     #[serde(default)]
     pub share: i64,
+}
+
+/// 搜索结果为什么没有可选视频。只用于日志和单测，不应直接发进群。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickMiss {
+    EmptyTitle,
+    NoExactMatch,
+    CoverMismatch,
+}
+
+impl PickMiss {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::EmptyTitle => "卡片标题为空",
+            Self::NoExactMatch => "搜索没有标题完全一致的视频",
+            Self::CoverMismatch => "同名视频的封面与卡片不一致",
+        }
+    }
+}
+
+/// 一个通过筛选的同名候选。列表里直接把 BV 号放进可点击文本，选择无需缓存。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SearchChoice {
+    bvid: String,
+    /// 已解码、折叠空白的作者昵称；为空时渲染成 [`UNKNOWN_AUTHOR`]。
+    author: String,
+}
+
+/// 从 B 站小程序卡片得到的反查条件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CardExpectation {
+    /// 已按 [`normalize_title`] 归一化。
+    title: String,
+    preview: String,
+}
+
+impl CardExpectation {
+    fn from_message(message: &qqbot_api::MessageEvent) -> Option<Self> {
+        let card = message.ark_card()?;
+        if card.ark_type != Some("miniapp") || !card.source.is_some_and(is_bili_card_source) {
+            return None;
+        }
+        let title = normalize_title(card.title?);
+        if title.is_empty() {
+            return None;
+        }
+        Some(Self { title, preview: card.preview.unwrap_or_default().trim().to_string() })
+    }
+
+    /// 搜索只是候选来源，最终以稿件接口返回的标题/封面为准再确认一次。
+    fn matches_video(&self, video: &BiliVideo) -> bool {
+        if normalize_title(&video.title) != self.title {
+            return false;
+        }
+        if let Some(card_cover) = bili_cover_key(&self.preview) {
+            return bili_cover_key(&video.pic) == Some(card_cover);
+        }
+        true
+    }
+}
+
+/// 小程序卡片的来源必须是真实样本里的 B 站值，不能只凭标题“像视频”就搜。
+fn is_bili_card_source(raw: &str) -> bool {
+    let raw = raw.trim();
+    raw == "哔哩哔哩" || raw.eq_ignore_ascii_case("bilibili")
+}
+
+/// 比较标题时只折叠空白：不做模糊匹配，也不擅自改全半角或标点。
+fn normalize_title(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 解码搜索接口文本里的 HTML 实体（`&amp;` / 数字实体等）。
+///
+/// 不能直接连续 `str::replace`：例如原始标题里的 `&lt;` 会被接口编码成
+/// `&amp;lt;`，先替换 `&amp;` 再替换 `&lt;` 就会多解一层。
+fn decode_html_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let candidate = &rest[at..];
+        let Some(end) = candidate.find(';') else {
+            out.push_str(candidate);
+            return out;
+        };
+        if let Some(decoded) = decode_html_entity(&candidate[1..end]) {
+            out.push(decoded);
+            rest = &candidate[end + 1..];
+        } else {
+            out.push('&');
+            rest = &candidate[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_html_entity(entity: &str) -> Option<char> {
+    if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+        return u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
+    }
+    if let Some(decimal) = entity.strip_prefix('#') {
+        return decimal.parse::<u32>().ok().and_then(char::from_u32);
+    }
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some('\u{00A0}'),
+        _ => None,
+    }
+}
+
+/// 搜索结果的标题（以及可能的作者高亮）把命中词包在 `<em class="keyword">` 里，
+/// 还可能带 HTML 实体。只去掉这一种已知高亮标签，正文里真实出现的尖括号不能误删。
+fn clean_search_text(raw: &str) -> String {
+    let without_emphasis =
+        raw.replace("<em class=\"keyword\">", "").replace("</em>", "");
+    normalize_title(&decode_html_entities(&without_emphasis))
+}
+
+fn valid_bvid(raw: &str) -> bool {
+    let raw = raw.trim();
+    raw.len() == 12
+        && raw.starts_with("BV")
+        && raw[2..].bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// 只有整条消息（忽略首尾空白）就是一个 BV 号时，才把它当成展开选择。
+///
+/// 候选列表的点击文本直接放 BV 号；不额外加前缀，也明确不识别夹在句子里的 BV。
+fn bare_bvid(content: &str) -> Option<&str> {
+    let raw = content.trim();
+    valid_bvid(raw).then_some(raw)
+}
+
+/// B 站封面在 CDN 上的稳定资源路径。
+///
+/// 搜索接口的 `pic` 是 `//i1.hdslb.com/bfs/...jpg`，稿件接口常给 `http://i0...`，
+/// 卡片还可能带 `@...webp` 缩放后缀、分片域名也可能变。只比较 `/bfs/` 起的
+/// 路径部分，忽略协议、域名、查询串和 `@` 之后的图片处理参数。
+fn bili_cover_key(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    let tail = &raw[raw.find("/bfs/")?..];
+    let end = tail.find(['?', '#']).unwrap_or(tail.len());
+    let path = &tail[..end];
+    let path = path.split('@').next().unwrap_or(path);
+    (!path.is_empty()).then_some(path)
+}
+
+/// 从一页搜索结果里取出全部可展示的同名候选，保持接口返回顺序。
+///
+/// 先要求标题精确相等；卡片预览若能和 B 站 CDN 对上，还必须同封面。
+/// 当前 QQ 小程序给的 `preview` 是 `qq.ugcimg.cn` 的不透明转存地址，
+/// 因而通常无法比封面。结果可能是唯一候选（直接展开），也可能是多个同名候选
+/// （发作者列表让用户选）；同一 BV 重复出现只保留第一条。
+fn pick_search_candidates(
+    card_title: &str,
+    card_preview: &str,
+    results: &[SearchVideo],
+) -> Result<Vec<SearchChoice>, PickMiss> {
+    let card_title = normalize_title(card_title);
+    if card_title.is_empty() {
+        return Err(PickMiss::EmptyTitle);
+    }
+    let exact: Vec<&SearchVideo> = results
+        .iter()
+        .filter(|video| {
+            video.kind == "video"
+                && valid_bvid(&video.bvid)
+                && clean_search_text(&video.title) == card_title
+        })
+        .collect();
+    if exact.is_empty() {
+        return Err(PickMiss::NoExactMatch);
+    }
+
+    let card_cover = bili_cover_key(card_preview);
+    let mut seen = HashSet::new();
+    let mut choices = Vec::new();
+    for video in exact {
+        if let Some(cover) = card_cover
+            && bili_cover_key(&video.pic) != Some(cover)
+        {
+            continue;
+        }
+        let bvid = video.bvid.trim();
+        if !seen.insert(bvid) {
+            continue;
+        }
+        let author = clean_search_text(&video.author);
+        choices.push(SearchChoice {
+            bvid: bvid.to_string(),
+            author: if author.is_empty() { UNKNOWN_AUTHOR.to_string() } else { author },
+        });
+    }
+    if choices.is_empty() {
+        return Err(if card_cover.is_some() { PickMiss::CoverMismatch } else { PickMiss::NoExactMatch });
+    }
+    Ok(choices)
+}
+
+/// 与 [`cmd_input`] 的 urlencode 口径一致：只放过 unreserved 字符，其余按字节 `%XX`。
+fn cmd_attr_encoded_len(raw: &str) -> usize {
+    raw.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => 1,
+            _ => 3,
+        })
+        .sum()
+}
+
+/// `show` 属性上限 100 字符；按 urlencode 后的长度保守截断，保证作者名再长也能点。
+fn fit_choice_label(author: &str) -> String {
+    if cmd_attr_encoded_len(author) <= CMD_INPUT_ATTR_LIMIT {
+        return author.to_string();
+    }
+    let ellipsis = '…';
+    let budget = CMD_INPUT_ATTR_LIMIT - cmd_attr_encoded_len(&ellipsis.to_string());
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in author.chars() {
+        let mut buf = [0u8; 4];
+        let encoded = cmd_attr_encoded_len(ch.encode_utf8(&mut buf));
+        if used + encoded > budget {
+            break;
+        }
+        used += encoded;
+        out.push(ch);
+    }
+    out.push(ellipsis);
+    out
+}
+
+/// 多个同名视频的候选列表（Markdown）。
+///
+/// 每项只有作者名是 `qqbot-cmd-input` 的可点文本，`text` 直接放该稿件的 BV 号；
+/// 用户点击后先把 BV 号插进输入框，再按发送才会到达机器人（群聊不支持 `cmd-enter`）。
+/// 不保存候选、不设 token 或有效期，旧列表只要稿件还在就能继续点。
+fn render_search_choices(choices: &[SearchChoice]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "## 找到多个同名视频");
+    let _ = writeln!(out);
+    if choices.len() > SEARCH_CHOICE_LIMIT {
+        let _ = writeln!(
+            out,
+            "同名共 {} 个，先列前 {} 个：",
+            choices.len(),
+            SEARCH_CHOICE_LIMIT
+        );
+        let _ = writeln!(out);
+    }
+    for (index, choice) in choices.iter().take(SEARCH_CHOICE_LIMIT).enumerate() {
+        let label = fit_choice_label(&choice.author);
+        let _ = writeln!(out, "{}. {}", index + 1, cmd_input(&choice.bvid, &label));
+    }
+    let _ = write!(out, "\n> 点击作者名，再按发送即可展开对应视频。");
+    out
 }
 
 /// 中文标点。
@@ -381,6 +709,49 @@ impl Drop for CardClaim<'_> {
     }
 }
 
+/// 搜索接口的两种结果：正常的一页视频，或者明确的风控。
+///
+/// 风控单独分出来，是因为只有它值得刷新匿名 Cookie 后再试一次；
+/// 超时、解析失败、业务码错误都不能靠重试解决。
+enum SearchReply {
+    Videos(Vec<SearchVideo>),
+    Challenge(String),
+}
+
+/// 匿名搜索 Cookie。只留在进程内，不写日志，也不写入数据库。
+struct CachedCookie {
+    header: String,
+    refreshed_at: Instant,
+}
+
+/// 只取不需要登录的跟踪 Cookie，丢掉 `Path` / `HttpOnly` 等响应指令。
+fn anonymous_cookie_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for value in headers.get_all(SET_COOKIE) {
+        let Ok(raw) = value.to_str() else { continue };
+        let pair = raw.split(';').next().unwrap_or_default().trim();
+        let Some((name, value)) = pair.split_once('=') else { continue };
+        let name = name.trim();
+        let value = value.trim();
+        if !value.is_empty()
+            && matches!(name, "buvid3" | "buvid4" | "b_nut")
+            && !pairs.iter().any(|(existing, _)| *existing == name)
+        {
+            pairs.push((name, value));
+        }
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    Some(
+        pairs
+            .into_iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
 /// B 站插件：链接展开 + 订阅管理。
 ///
 /// `Clone` 是必需的：同一个实例要挂到监听器与两条命令路由上。
@@ -389,11 +760,17 @@ pub struct BiliPlugin {
     config: BiliConfig,
     http: reqwest::Client,
     seen: Arc<Mutex<CardHistory>>,
+    cookies: Arc<Mutex<Option<CachedCookie>>>,
 }
 
 impl BiliPlugin {
     pub fn new(config: BiliConfig, http: reqwest::Client) -> Self {
-        Self { config, http, seen: Arc::new(Mutex::new(CardHistory::default())) }
+        Self {
+            config,
+            http,
+            seen: Arc::new(Mutex::new(CardHistory::default())),
+            cookies: Arc::new(Mutex::new(None)),
+        }
     }
 
     /// `哔哩订阅 <uid>`。
@@ -501,7 +878,7 @@ impl BiliPlugin {
         )
         .await
         .map_err(|err| err.to_string())?;
-        let body = res.text().await.map_err(|err| err.to_string())?;
+        let body = res.text().await.map_err(|err| FetchError::Body(err).to_string())?;
         let parsed: CardResponse =
             serde_json::from_str(&body).map_err(|err| format!("解析响应失败：{err}"))?;
         if parsed.code != 0 {
@@ -537,7 +914,7 @@ impl BiliPlugin {
         let res = crate::http::send(self.http.get(&url).header("Accept", "application/json"))
             .await
             .map_err(|err| err.to_string())?;
-        let body = res.text().await.map_err(|err| err.to_string())?;
+        let body = res.text().await.map_err(|err| FetchError::Body(err).to_string())?;
         let parsed: BiliResponse =
             serde_json::from_str(&body).map_err(|err| format!("解析响应失败：{err}"))?;
         if parsed.code != 0 {
@@ -548,6 +925,139 @@ impl BiliPlugin {
             });
         }
         parsed.data.ok_or_else(|| "接口没有返回稿件数据".to_string())
+    }
+
+    fn cached_cookie(&self) -> Option<String> {
+        let cache = self.cookies.lock().ok()?;
+        let cookie = cache.as_ref()?;
+        (cookie.refreshed_at.elapsed() < COOKIE_TTL).then(|| cookie.header.clone())
+    }
+
+    fn remember_cookie(&self, header: String) {
+        if let Ok(mut cache) = self.cookies.lock() {
+            *cache = Some(CachedCookie { header, refreshed_at: Instant::now() });
+        }
+    }
+
+    /// 取一次 B 站主页的匿名 Cookie。
+    ///
+    /// 不能用登录 Cookie：搜索只需要匿名跟踪标记，而登录凭证一旦进配置/日志
+    /// 就是把用户账号交出去。这里只从 `Set-Cookie` 取三个已知的匿名名字。
+    async fn refresh_cookie(&self) -> Result<String, String> {
+        let req = self
+            .http
+            .get(&self.config.cookie_api)
+            .header(USER_AGENT, BROWSER_USER_AGENT)
+            .header(ACCEPT, "text/html,application/xhtml+xml");
+        let res = http::send(req).await.map_err(|err| format!("刷新匿名 Cookie 失败：{err}"))?;
+        let Some(header) = anonymous_cookie_header(res.headers()) else {
+            return Err("B 站主页没有返回匿名 Cookie".to_string());
+        };
+        self.remember_cookie(header.clone());
+        Ok(header)
+    }
+
+    async fn cookie_header(&self) -> Result<String, String> {
+        if let Some(header) = self.cached_cookie() {
+            return Ok(header);
+        }
+        self.refresh_cookie().await
+    }
+
+    /// 发一次视频搜索。HTTP 412 与 HTTP 200 但 `code=-412` 都归为风控。
+    async fn search_once(&self, keyword: &str, cookie: &str) -> Result<SearchReply, String> {
+        let req = self
+            .http
+            .get(&self.config.search_api)
+            .query(&[
+                ("search_type", "video"),
+                ("keyword", keyword),
+                ("page", "1"),
+                ("order", SEARCH_ORDER),
+                ("page_size", SEARCH_PAGE_SIZE),
+            ])
+            .header(USER_AGENT, BROWSER_USER_AGENT)
+            .header(ACCEPT, "application/json")
+            .header(REFERER, SEARCH_REFERER)
+            .header(COOKIE, cookie);
+        let res = match http::send(req).await {
+            Ok(res) => res,
+            Err(FetchError::Status(412)) => {
+                return Ok(SearchReply::Challenge("HTTP 412".to_string()));
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        let body = res.text().await.map_err(|err| FetchError::Body(err).to_string())?;
+        let parsed: SearchResponse =
+            serde_json::from_str(&body).map_err(|err| format!("解析响应失败：{err}"))?;
+        if parsed.code != 0 {
+            let reason = if parsed.message.is_empty() {
+                format!("接口返回 code={}", parsed.code)
+            } else {
+                parsed.message
+            };
+            if parsed.code == -412 {
+                return Ok(SearchReply::Challenge(reason));
+            }
+            return Err(reason);
+        }
+        Ok(SearchReply::Videos(parsed.data.and_then(|data| data.result).unwrap_or_default()))
+    }
+
+    async fn search_videos(&self, keyword: &str) -> Result<Vec<SearchVideo>, String> {
+        let cookie = self.cookie_header().await?;
+        match self.search_once(keyword, &cookie).await? {
+            SearchReply::Videos(videos) => Ok(videos),
+            SearchReply::Challenge(reason) => {
+                tracing::info!(%reason, "B 站搜索触发风控，刷新匿名 Cookie 后重试一次");
+                let cookie = self.refresh_cookie().await?;
+                match self.search_once(keyword, &cookie).await? {
+                    SearchReply::Videos(videos) => Ok(videos),
+                    SearchReply::Challenge(reason) => Err(format!("搜索仍被风控：{reason}")),
+                }
+            }
+        }
+    }
+
+    async fn search_card_candidates(&self, card: &CardExpectation) -> Result<Vec<SearchChoice>, String> {
+        let results = self.search_videos(&card.title).await?;
+        pick_search_candidates(&card.title, &card.preview, &results)
+            .map_err(|miss| miss.reason().to_string())
+    }
+
+    /// 展开已经确定的 BV。`card` 是搜索卡片时保留的反查条件；用户直接发纯 BV
+    /// 或从候选列表点选时没有它，只能以稿件接口返回的当前信息为准。
+    async fn expand_video(
+        &self,
+        ctx: &Ctx,
+        bvid: &str,
+        card: Option<&CardExpectation>,
+    ) -> Handled {
+        let Some(claim) = CardClaim::acquire(&self.seen, ctx.target.key(), bvid) else {
+            tracing::debug!(bvid, "跳过重复或超出容量的 B 站卡片");
+            return Handled::Consumed;
+        };
+
+        let video = match self.fetch_video(bvid).await {
+            Ok(video) => video,
+            Err(reason) => {
+                tracing::warn!(error = %reason, bvid, "获取稿件信息失败");
+                return Handled::Next;
+            }
+        };
+        if let Some(card) = card && !card.matches_video(&video) {
+            tracing::warn!(bvid, "B 站小程序卡片搜索到的稿件与卡片不一致，跳过展开");
+            return Handled::Next;
+        }
+
+        // 一条 markdown 消息搞定：封面是正文里的一行，平台转存失败也不会
+        // 影响标题/数据/链接（`force_verify_image_resource` 默认 false），
+        // 所以这里**不做**兜底重发 —— 与其它 markdown 插件一致。
+        let md = format_card(&video);
+        if let Err(err) = claim.send(ctx.reply.markdown(md)).await {
+            tracing::warn!(error = %err, hint = err.hint().unwrap_or("-"), "B 站卡片发送失败");
+        }
+        Handled::Consumed
     }
 
 }
@@ -561,55 +1071,75 @@ impl Handler for BiliPlugin {
             _ => {}
         }
 
-        // 正文里没有链接时再看结构化卡片：只有图文分享（`ark_type = "tuwen"`）带
-        // `jump_url`；小程序卡片（`miniapp`）里只有标题和预览图，没有地址 —— 见
-        // `MessageEvent::ark_jump_url` 的说明。
-        let Some(link) =
-            find_link(ctx.content()).or_else(|| ctx.message.ark_jump_url().and_then(find_link))
-        else {
-            return Handled::Next;
-        };
+        // 同名候选列表的点击会把这个 BV 号直接填进输入框。只有**整条消息**恰好
+        // 是一个合法 BV 号才展开，避免把正文里顺手提到 BV 号的聊天也当成选择。
+        // 选择完全无状态：不查缓存、不绑会话，旧列表或手动输入同一个 BV 等价。
+        if let Some(bvid) = bare_bvid(ctx.content()) {
+            return self.expand_video(ctx, bvid, None).await;
+        }
 
-        // 短链要先跟一次重定向才知道指向哪。
-        let resolved = if link.contains("b23.tv") {
-            match self.resolve_short(&link).await {
-                Ok(url) => url,
+        // 有现成链接（正文链接或图文分享的 `jump_url`）时走原路径。只有完全没有
+        // 链接时，才看顶层 B 站小程序卡片：它不带 `jump_url`，但还有标题/来源可反查。
+        let link =
+            find_link(ctx.content()).or_else(|| ctx.message.ark_jump_url().and_then(find_link));
+        let card;
+        let bvid = if let Some(link) = link {
+            // 短链要先跟一次重定向才知道指向哪。
+            let resolved = if link.contains("b23.tv") {
+                match self.resolve_short(&link).await {
+                    Ok(url) => url,
+                    Err(reason) => {
+                        tracing::warn!(error = %reason, "B 站短链解析失败");
+                        return Handled::Next;
+                    }
+                }
+            } else {
+                link
+            };
+
+            // 不是视频（动态 / 专栏）就交给后面的插件 —— C2 还没做，
+            // 这里返回 Next 而不是 Consumed，免得把链接消息吞掉却不回应。
+            let Some(bvid) = extract_bvid(&resolved) else {
+                return Handled::Next;
+            };
+            card = None;
+            bvid
+        } else if let Some(expectation) = CardExpectation::from_message(&ctx.message) {
+            match self.search_card_candidates(&expectation).await {
+                Ok(choices) => match choices.as_slice() {
+                    [only] => {
+                        card = Some(expectation);
+                        only.bvid.clone()
+                    }
+                    [] => {
+                        tracing::warn!("B 站小程序卡片搜索没有可展示的同名候选");
+                        return Handled::Next;
+                    }
+                    _ => {
+                        let count = choices.len();
+                        let md = render_search_choices(&choices);
+                        if let Err(err) = ctx.reply.markdown(md).await {
+                            tracing::warn!(
+                                error = %err,
+                                hint = err.hint().unwrap_or("-"),
+                                "B 站同名候选列表发送失败"
+                            );
+                        } else {
+                            tracing::info!(count, "B 站小程序卡片有多个同名候选，已发送作者列表");
+                        }
+                        return Handled::Consumed;
+                    }
+                },
                 Err(reason) => {
-                    tracing::warn!(error = %reason, "B 站短链解析失败");
+                    tracing::warn!(error = %reason, "B 站小程序卡片搜索未命中");
                     return Handled::Next;
                 }
             }
         } else {
-            link
-        };
-
-        // 不是视频（动态 / 专栏）就交给后面的插件 —— C2 还没做，
-        // 这里返回 Next 而不是 Consumed，免得把链接消息吞掉却不回应。
-        let Some(bvid) = extract_bvid(&resolved) else {
             return Handled::Next;
         };
 
-        let Some(claim) = CardClaim::acquire(&self.seen, ctx.target.key(), &bvid) else {
-            tracing::debug!(bvid, "跳过重复或超出容量的 B 站卡片");
-            return Handled::Consumed;
-        };
-
-        let video = match self.fetch_video(&bvid).await {
-            Ok(video) => video,
-            Err(reason) => {
-                tracing::warn!(error = %reason, bvid, "获取稿件信息失败");
-                return Handled::Next;
-            }
-        };
-
-        // 一条 markdown 消息搞定：封面是正文里的一行，平台转存失败也不会
-        // 影响标题/数据/链接（`force_verify_image_resource` 默认 false），
-        // 所以这里**不做**兜底重发 —— 与其它 markdown 插件一致。
-        let md = format_card(&video);
-        if let Err(err) = claim.send(ctx.reply.markdown(md)).await {
-            tracing::warn!(error = %err, hint = err.hint().unwrap_or("-"), "B 站卡片发送失败");
-        }
-        Handled::Consumed
+        self.expand_video(ctx, &bvid, card.as_ref()).await
     }
 
     fn name(&self) -> &'static str {
@@ -619,6 +1149,10 @@ impl Handler for BiliPlugin {
 
 #[cfg(test)]
 mod tests {
+    use reqwest::header::{HeaderMap, HeaderValue};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
     use super::*;
 
     #[tokio::test]
@@ -712,6 +1246,418 @@ mod tests {
     }
 
     #[test]
+    fn a_choice_accepts_only_a_whole_message_that_is_one_bv() {
+        let bvid = "BV1mokxBtEZh";
+        assert_eq!(bare_bvid(bvid), Some(bvid));
+        assert_eq!(bare_bvid("  BV1mokxBtEZh\n"), Some(bvid), "首尾空白由输入框带入时可忽略");
+        assert_eq!(bare_bvid("哔哩选择 BV1mokxBtEZh"), None, "点击文本没有额外前缀");
+        assert_eq!(bare_bvid("看看 BV1mokxBtEZh"), None, "普通聊天里提到的 BV 不触发");
+        assert_eq!(bare_bvid("BV1mokxBtEZh 谢谢"), None);
+        assert_eq!(bare_bvid("https://www.bilibili.com/video/BV1mokxBtEZh"), None);
+    }
+
+    #[test]
+    fn cleans_search_emphasis_and_html_entities_once() {
+        assert_eq!(normalize_title("  目标\u{3000}标题\n第二行 "), "目标 标题 第二行");
+        assert_eq!(
+            clean_search_text(r#"<em class="keyword">量子</em> &amp; 猫 &lt;3"#),
+            "量子 & 猫 <3"
+        );
+        assert_eq!(clean_search_text("A &amp;lt; B"), "A &lt; B", "实体只能解一层");
+        assert_eq!(decode_html_entities("&#x4E2D;&#25991;&quot;"), "中文\"");
+        assert_eq!(clean_search_text("保留 <不是高亮> 标签"), "保留 <不是高亮> 标签");
+    }
+
+    #[test]
+    fn cover_keys_ignore_host_scheme_and_size_suffix() {
+        assert_eq!(
+            bili_cover_key("http://i0.hdslb.com/bfs/archive/abc.jpg@672w_378h_1c.webp?x=1"),
+            Some("/bfs/archive/abc.jpg")
+        );
+        assert_eq!(
+            bili_cover_key("//i1.hdslb.com/bfs/archive/abc.jpg"),
+            Some("/bfs/archive/abc.jpg")
+        );
+        assert_eq!(bili_cover_key("https://qq.ugcimg.cn/v1/token"), None);
+    }
+
+    fn search_video(kind: &str, bvid: &str, title: &str, pic: &str) -> SearchVideo {
+        SearchVideo {
+            kind: kind.to_string(),
+            author: "测试作者".to_string(),
+            bvid: bvid.to_string(),
+            title: title.to_string(),
+            pic: pic.to_string(),
+        }
+    }
+
+    fn test_bvid(n: u32) -> String {
+        format!("BV1{n:09}")
+    }
+
+    #[test]
+    fn picks_exact_title_instead_of_the_first_fuzzy_result() {
+        let fuzzy = test_bvid(1);
+        let exact = test_bvid(2);
+        let results = vec![
+            search_video("video", &fuzzy, "这个结果并不精确", "//i0.hdslb.com/bfs/archive/a.jpg"),
+            search_video(
+                "video",
+                &exact,
+                r#"目标<em class="keyword">标题</em>"#,
+                "//i0.hdslb.com/bfs/archive/b.jpg",
+            ),
+        ];
+        assert_eq!(
+            pick_search_candidates("目标标题", "https://qq.ugcimg.cn/v1/token", &results),
+            Ok(vec![SearchChoice { bvid: exact, author: "测试作者".into() }])
+        );
+        assert_eq!(
+            pick_search_candidates("完全不存在的标题", "https://qq.ugcimg.cn/v1/token", &results),
+            Err(PickMiss::NoExactMatch)
+        );
+        assert_eq!(pick_search_candidates("   ", "", &results), Err(PickMiss::EmptyTitle));
+
+        let non_video = vec![search_video(
+            "article",
+            &test_bvid(3),
+            "目标标题",
+            "//i0.hdslb.com/bfs/archive/c.jpg",
+        )];
+        assert_eq!(
+            pick_search_candidates("目标标题", "https://qq.ugcimg.cn/v1/token", &non_video),
+            Err(PickMiss::NoExactMatch)
+        );
+        let invalid_bvid =
+            vec![search_video("video", "BV123", "目标标题", "//i0.hdslb.com/bfs/archive/d.jpg")];
+        assert_eq!(
+            pick_search_candidates("目标标题", "https://qq.ugcimg.cn/v1/token", &invalid_bvid),
+            Err(PickMiss::NoExactMatch)
+        );
+    }
+
+    #[test]
+    fn multiple_exact_titles_become_choices_after_comparable_cover_filtering() {
+        let first = test_bvid(10);
+        let second = test_bvid(11);
+        let mut first_video = search_video(
+            "video",
+            &first,
+            "同名视频",
+            "//i0.hdslb.com/bfs/archive/a.jpg@100w.webp",
+        );
+        first_video.author = "作者甲".into();
+        let mut second_video = search_video(
+            "video",
+            &second,
+            r#"同名<em class="keyword">视频</em>"#,
+            "//i1.hdslb.com/bfs/archive/b.jpg",
+        );
+        second_video.author = "作者乙".into();
+        let results = vec![first_video, second_video];
+        assert_eq!(
+            pick_search_candidates("同名视频", "https://i2.hdslb.com/bfs/archive/b.jpg?x=1", &results),
+            Ok(vec![SearchChoice { bvid: second.clone(), author: "作者乙".into() }]),
+            "能比封面时只剩唯一个同名稿件，仍走原路径"
+        );
+        assert_eq!(
+            pick_search_candidates("同名视频", "https://qq.ugcimg.cn/v1/token", &results),
+            Ok(vec![
+                SearchChoice { bvid: first.clone(), author: "作者甲".into() },
+                SearchChoice { bvid: second.clone(), author: "作者乙".into() },
+            ]),
+            "QQ 的转存预览图不能比封面，按搜索顺序保留每个同名候选供用户选择"
+        );
+        assert_eq!(
+            pick_search_candidates(
+                "同名视频",
+                "https://i2.hdslb.com/bfs/archive/other.jpg",
+                &results
+            ),
+            Err(PickMiss::CoverMismatch)
+        );
+
+        let single = vec![search_video(
+            "video",
+            &first,
+            "同名视频",
+            "//i0.hdslb.com/bfs/archive/a.jpg",
+        )];
+        assert_eq!(
+            pick_search_candidates(
+                "同名视频",
+                "https://i0.hdslb.com/bfs/archive/other.jpg",
+                &single
+            ),
+            Err(PickMiss::CoverMismatch),
+            "卡片封面能比较且不一致时，哪怕只有一个同名结果也不能接受"
+        );
+    }
+
+    #[test]
+    fn choices_are_deduplicated_by_bvid_and_clean_the_author_name() {
+        let first = test_bvid(20);
+        let second = test_bvid(21);
+        let mut first_video = search_video("video", &first, "同名视频", "//i0.hdslb.com/a.jpg");
+        first_video.author = r#"<em class="keyword">作者</em>甲 &amp; 朋友"#.into();
+        let mut second_video = search_video("video", &second, "同名视频", "//i0.hdslb.com/b.jpg");
+        second_video.author = "  \u{3000} ".into();
+        let results = vec![first_video.clone(), first_video, second_video];
+
+        assert_eq!(
+            pick_search_candidates("同名视频", "https://qq.ugcimg.cn/v1/token", &results),
+            Ok(vec![
+                SearchChoice { bvid: first, author: "作者甲 & 朋友".into() },
+                SearchChoice { bvid: second, author: UNKNOWN_AUTHOR.into() },
+            ])
+        );
+    }
+
+    #[test]
+    fn choice_list_puts_only_a_bv_number_in_each_clickable_text() {
+        let first = test_bvid(30);
+        let second = test_bvid(31);
+        let choices = vec![
+            SearchChoice { bvid: first.clone(), author: "作者甲".into() },
+            SearchChoice { bvid: second.clone(), author: "作者乙".into() },
+        ];
+        let want = format!(
+            "## 找到多个同名视频\n\n1. {}\n2. {}\n\n> 点击作者名，再按发送即可展开对应视频。",
+            cmd_input(&first, "作者甲"),
+            cmd_input(&second, "作者乙")
+        );
+        let md = render_search_choices(&choices);
+        assert_eq!(md, want);
+        assert_eq!(md.matches("<qqbot-cmd-input ").count(), 2);
+        assert!(md.contains(&format!("text=\"{first}\"")), "{md}");
+        assert!(md.contains(&format!("text=\"{second}\"")), "{md}");
+        assert!(!md.contains("哔哩选择"), "点击文本里只放纯 BV 号: {md}");
+    }
+
+    #[test]
+    fn choice_list_is_capped_and_long_author_labels_still_fit_the_attribute() {
+        let choices: Vec<SearchChoice> = (1..=12)
+            .map(|n| SearchChoice {
+                bvid: test_bvid(n + 40),
+                author: format!("作者{n}"),
+            })
+            .collect();
+        let md = render_search_choices(&choices);
+        assert!(md.contains("同名共 12 个，先列前 10 个："), "{md}");
+        assert_eq!(md.matches("<qqbot-cmd-input ").count(), SEARCH_CHOICE_LIMIT);
+        assert!(!md.contains(&test_bvid(51)), "第 11 条不应出现在列表里: {md}");
+        assert!(!md.contains(&test_bvid(52)), "第 12 条不应出现在列表里: {md}");
+
+        let long_author = "很长的作者名".repeat(20);
+        let label = fit_choice_label(&long_author);
+        assert!(label.ends_with('…'), "{label}");
+        assert!(cmd_attr_encoded_len(&label) <= CMD_INPUT_ATTR_LIMIT, "{label}");
+        assert!(long_author.starts_with(label.strip_suffix('…').unwrap()));
+        let md = render_search_choices(&[SearchChoice {
+            bvid: test_bvid(60),
+            author: long_author,
+        }]);
+        assert!(md.contains(&cmd_input(&test_bvid(60), &label)), "{md}");
+    }
+
+    #[test]
+    fn only_bilibili_miniapp_cards_enter_the_search_fallback() {
+        let ev = |raw: &str| -> qqbot_api::MessageEvent { serde_json::from_str(raw).unwrap() };
+        let miniapp = ev(
+            r#"{"id":"M1","message_type":3,"ark_data":{"ark_type":"miniapp","fields":{
+                 "title":" 目标\u3000标题 ","preview":"https://qq.ugcimg.cn/v1/token",
+                 "source":"哔哩哔哩","source_logo":"https://x/logo.png"}}}"#,
+        );
+        assert_eq!(
+            CardExpectation::from_message(&miniapp),
+            Some(CardExpectation {
+                title: "目标 标题".into(),
+                preview: "https://qq.ugcimg.cn/v1/token".into(),
+            })
+        );
+
+        let tuwen = ev(
+            r#"{"id":"M2","message_type":3,"ark_data":{"ark_type":"tuwen","fields":{
+                 "title":"目标标题","source":"哔哩哔哩","jump_url":"https://b23.tv/abc"}}}"#,
+        );
+        assert_eq!(CardExpectation::from_message(&tuwen), None, "有链接的图文卡片仍走旧路径");
+
+        let other_source = ev(
+            r#"{"id":"M3","message_type":3,"ark_data":{"ark_type":"miniapp","fields":{
+                 "title":"目标标题","preview":"https://x/y","source":"不是 B 站"}}}"#,
+        );
+        assert_eq!(CardExpectation::from_message(&other_source), None);
+        let ascii_source = ev(
+            r#"{"id":"M4","message_type":3,"ark_data":{"ark_type":"miniapp","fields":{
+                 "title":"目标标题","preview":"https://x/y","source":"BILIBILI"}}}"#,
+        );
+        assert!(CardExpectation::from_message(&ascii_source).is_some());
+
+        let nested = ev(
+            r#"{"id":"M5","msg_elements":[{"message_type":3,"ark_data":{"ark_type":"miniapp","fields":{
+                 "title":"目标标题","preview":"https://x/y","source":"哔哩哔哩"}}}]}"#,
+        );
+        assert_eq!(
+            CardExpectation::from_message(&nested),
+            None,
+            "引用或聊天记录里的卡片不能当成当前消息展开"
+        );
+    }
+
+    #[test]
+    fn final_view_must_match_the_card_title_and_comparable_cover() {
+        let card =
+            CardExpectation { title: "目标 标题".into(), preview: "https://qq.ugcimg.cn/v1/token".into() };
+        let mut video = sample();
+        video.title = " 目标\u{3000}标题 ".into();
+        assert!(card.matches_video(&video));
+        video.title = "另一个稿件".into();
+        assert!(!card.matches_video(&video));
+
+        let comparable = CardExpectation {
+            title: "标题".into(),
+            preview: "http://i9.hdslb.com/bfs/archive/abc.jpg@320w.webp?x=1".into(),
+        };
+        let mut video = sample();
+        assert!(comparable.matches_video(&video));
+        video.pic = "https://i0.hdslb.com/bfs/archive/other.jpg".into();
+        assert!(!comparable.matches_video(&video));
+    }
+
+    #[test]
+    fn anonymous_cookie_header_keeps_only_tracking_cookies() {
+        let mut headers = HeaderMap::new();
+        headers.append(SET_COOKIE, HeaderValue::from_static("buvid3=abc; Path=/; HttpOnly"));
+        headers.append(SET_COOKIE, HeaderValue::from_static("b_nut=123; Path=/"));
+        headers.append(SET_COOKIE, HeaderValue::from_static("SESSDATA=secret; Path=/"));
+        assert_eq!(
+            anonymous_cookie_header(&headers).as_deref(),
+            Some("buvid3=abc; b_nut=123"),
+            "不能把登录 Cookie 或响应指令塞进请求头"
+        );
+        assert_eq!(anonymous_cookie_header(&HeaderMap::new()), None);
+    }
+
+    fn mock_response(status: &str, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
+        let mut raw = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (name, value) in headers {
+            raw.push_str(&format!("{name}: {value}\r\n"));
+        }
+        raw.push_str("\r\n");
+        raw.push_str(body);
+        raw.into_bytes()
+    }
+
+    /// 按顺序回放脚本响应，并返回客户端实际发出的请求头（用于核对 Cookie 刷新）。
+    async fn scripted_server(
+        replies: Vec<Vec<u8>>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("绑定回环端口");
+        let addr = listener.local_addr().expect("取本地地址");
+        let handle = tokio::spawn(async move {
+            let mut requests = Vec::with_capacity(replies.len());
+            for reply in replies {
+                let (mut socket, _) = listener.accept().await.expect("接受连接");
+                let mut head = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buf)).await {
+                        Ok(Ok(0)) | Err(_) => break,
+                        Ok(Ok(n)) => head.extend_from_slice(&buf[..n]),
+                        Ok(Err(err)) => panic!("读请求失败：{err}"),
+                    }
+                }
+                requests.push(String::from_utf8_lossy(&head).into_owned());
+                socket.write_all(&reply).await.expect("写响应");
+                socket.flush().await.expect("刷响应");
+            }
+            requests
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn search_test_plugin(base: &str) -> BiliPlugin {
+        let config = BiliConfig {
+            search_api: format!("{base}/search"),
+            cookie_api: format!("{base}/"),
+            ..BiliConfig::default()
+        };
+        BiliPlugin::new(config, http::build_client().expect("构建测试客户端"))
+    }
+
+    #[tokio::test]
+    async fn search_412_refreshes_anonymous_cookie_and_retries_once() {
+        let bvid = test_bvid(7);
+        let body = serde_json::json!({
+            "code": 0,
+            "message": "OK",
+            "data": {"result": [{
+                "type": "video",
+                "bvid": bvid,
+                "title": "目标<em class=\"keyword\">标题</em>",
+                "pic": "//i0.hdslb.com/bfs/archive/a.jpg"
+            }]}
+        })
+        .to_string();
+        let replies = vec![
+            mock_response(
+                "200 OK",
+                &[("Set-Cookie", "buvid3=first; Path=/"), ("Set-Cookie", "b_nut=1; Path=/")],
+                "home",
+            ),
+            mock_response("412 Precondition Failed", &[], r#"{"code":-412}"#),
+            mock_response(
+                "200 OK",
+                &[("Set-Cookie", "buvid3=second; Path=/"), ("Set-Cookie", "b_nut=2; Path=/")],
+                "home",
+            ),
+            mock_response("200 OK", &[], &body),
+        ];
+        let (base, server) = scripted_server(replies).await;
+        let plugin = search_test_plugin(&base);
+
+        let results = plugin.search_videos("目标标题").await.expect("412 后刷新 Cookie 应重试成功");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].bvid, bvid);
+
+        let requests = server.await.expect("mock 服务器任务不应 panic");
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].starts_with("GET / "));
+        assert!(requests[1].starts_with("GET /search?"));
+        assert!(requests[1].to_ascii_lowercase().contains("buvid3=first"));
+        assert!(requests[1].contains("order=pubdate"), "{}", requests[1]);
+        assert!(requests[1].contains("page_size=50"), "{}", requests[1]);
+        assert!(requests[2].starts_with("GET / "));
+        assert!(requests[3].to_ascii_lowercase().contains("buvid3=second"));
+        assert!(requests[3].contains("order=pubdate"), "{}", requests[3]);
+        assert!(requests[3].contains("page_size=50"), "{}", requests[3]);
+    }
+
+    #[tokio::test]
+    async fn search_gives_up_after_the_second_challenge() {
+        let replies = vec![
+            mock_response("200 OK", &[("Set-Cookie", "buvid3=first; Path=/")], "home"),
+            mock_response(
+                "200 OK",
+                &[],
+                r#"{"code":-412,"message":"request was banned"}"#,
+            ),
+            mock_response("200 OK", &[("Set-Cookie", "buvid3=second; Path=/")], "home"),
+            mock_response("412 Precondition Failed", &[], r#"{"code":-412}"#),
+        ];
+        let (base, server) = scripted_server(replies).await;
+        let plugin = search_test_plugin(&base);
+
+        let err = plugin.search_videos("目标标题").await.expect_err("第二次风控必须放弃");
+        assert!(err.contains("搜索仍被风控"), "{err}");
+        let requests = server.await.expect("mock 服务器任务不应 panic");
+        assert_eq!(requests.len(), 4, "只能重试一次，不能形成循环");
+    }
+
+    #[test]
     fn formats_counts_with_units() {
         assert_eq!(format_count(0), "0");
         assert_eq!(format_count(-5), "0", "负数不该显示成负的播放量");
@@ -793,4 +1739,5 @@ mod tests {
         assert!(!text.contains("1970"), "{text}");
         assert!(!text.contains("> "), "{text}");
     }
+
 }

@@ -365,11 +365,12 @@ content="我第一次下载给的6块<@28800DF7B8FE4F830E9FF7C6DB937E35>"
 >
 > - `tuwen`（图文分享，3 张）：`fields.jump_url` 就是真实地址，B 站分享常见 `https://b23.tv/…`；
 > - `miniapp`（小程序卡片，26 张）：`fields` **只有 `title` / `preview` / `source` / `source_logo`**，
->   没有 URL。从 App 直接分享到群里默认生成的就是这一种 —— 消息里根本不存在视频地址，
->   任何代码都救不回来，只能请用户改贴链接；
+>   没有 URL。从 App 直接分享到群里默认生成的就是这一种 —— 消息里根本不存在视频地址。
+>   B 站插件可用 `title` + `source` 搜索视频：标题精确且唯一同名时经稿件接口复核后展开；
+>   多个同名候选则发作者可点击的 Markdown 列表，用户发送列表里的纯 BV 号后展开所选；搜不到不会猜；
 > - `map`（位置卡片）：只有 `address` / `desc`。
 >
-> 解析一律走 `MessageEvent::ark_jump_url()`，不要在插件里自己摸 `fields` 的字段名。
+> 字段解析一律走 `MessageEvent::ark_card()` / `ark_jump_url()`，不要在插件里自己摸 `fields` 的字段名。
 
 **MsgElement**：`msg_idx`、`author`、`message_type`（0 文本 / 3 结构化卡片 / 101 并行消息 / 102 聊天记录 / 103 引用消息）、`content`、`attachments`、`ark_data`、`msg_elements`（递归）
 
@@ -777,6 +778,16 @@ POST /v2/users/{user_openid}/files
   转存失败只影响那一行，正文照常显示 —— 所以**不做**兜底重发。
   走 markdown 也是**被迫**的：`msg_type=7` 的 `content` 是纯文本放不下排版，
   而 `msg_type=2` 又不能带富媒体 `file_info`，两者只能二选一。
+- **B 站同名候选列表**：搜索后若有多个标题精确一致、又没有可比较的封面能筛到唯一一条时，
+  发 `## 找到多个同名视频` + 有序列表（最多 10 条，超出注明「同名共 N 个，先列前 10 个」）。
+  搜索请求用 `order=pubdate&page_size=50`（最新发布、每页 50 条），不用默认综合排序：
+  实测完整标题在综合排序前 50 条里没有一条精确同名，按最新发布才返回同名稿件；
+  排序只扩大候选来源，最终仍逐条按标题精确相等、合法 BV 与可比较封面筛选，模糊结果不进列表。
+  每项是 `N. <qqbot-cmd-input text="BV号" show="作者名" reference="false" />`：
+  `text` **只放纯 BV 号**，不带前缀或序号；`show` 取搜索结果的 `author`，
+  空值显示「作者未知」，过长按 urlencode 后 100 字符的上限截断。
+  点击作者名只把 BV 号插入输入框，用户再按发送；机器人仅当**整条消息**恰好是一个合法 BV 号时，
+  直接按它查稿并发送卡片，不再搜索，也不保存候选/token/有效期。每个 BV 仍受 `CardClaim` 去重。
 - **日报**正常情况下发的是一张长图，走的是富媒体（`msg_type=7`）而不是 Markdown；
   **图拿不到时也走富媒体**：本地渲染一张同版式的长文卡（`templates/lines.svg`），
   而不是退回 Markdown 文字版。曾经就是退文字版的，问题在于「图床挂了」会让群里

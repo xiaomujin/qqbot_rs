@@ -18,7 +18,7 @@ Rust workspace 实现的 QQ 官方 API v2 机器人（群聊 / 单聊，不含�
 | MSRV | **1.100**，项目通过 `rust-toolchain.toml` 固定 Rust **1.100.0** 并安装 Clippy |
 | 结构 | 7 个 crate（`crates/*`）+ 根 package（**lib + bin**，`src/`）—— 装配在 lib 里，e2e 才引用得到 |
 | lint 策略 | `unsafe_code = "deny"`、clippy `correctness = "deny"`，**零警告** |
-| 测试基线 | 离线 426 项通过，另有 6 项忽略（含文档示例） |
+| 测试基线 | 离线 441 项通过，另有 6 项忽略（含文档示例） |
 | 运行时依赖 | 无。单静态二进制，不需要 Redis / 外部数据库 / Node / Chromium |
 
 ---
@@ -263,7 +263,7 @@ cargo check -p qqbot
 | 资源管理（关键词→素材） | `crates/qqbot-plugins/src/resource.rs` + `crates/qqbot-store/src/resource.rs` |
 | 数据库表结构 / schema 版本 | `crates/qqbot-store/src/schema.rs`。**两级版本管理**：不可再生表（`messages` / `resources` / `settings` / `bili_subscriptions` …）由 `SCHEMA_VERSION` 严格把关，版本不等**明确报错并要求删掉 `data/qqbot.db`**（报错发生在建表之前）；可再生表（`ammo` / `tarkov_item` / `tarkov_task*`）由 `TARKOV_SCHEMA_VERSION` 按**组**管理，版本不等就 `DROP` 这十张表并按最新 DDL 重建 + 触发回填，**不动消息历史**。加表 / 加列只改 `DDL` 并提对应版本号，不必写跨版本 `ALTER`（[ADR 0001](docs/adr/0001-plugin-outbound-refactor.md) 第 11 条） |
 | 塔科夫数据刷新（7 个静态 JSON → 三张表） | `crates/qqbot-plugins/src/tarkov_data.rs`。**唯一写入者**：每小时自动（`[tarkov] refresh_hours`，0 = 关）+ 启动时按时间戳回填 + 系统控制者的 `塔科夫更新数据` / `tkf更新数据`。先全部下载再全部解析，最后写库；失败保留旧数据。批量下载用 `http::build_bulk_client`（300s），别和交互命令的 20s client 混用 |
-| 插件对外 HTTP | `crates/qqbot-plugins/src/http.rs`（**插件唯一的对外 HTTP 入口**：统一 20s 超时与 UA，客户端带 `Accept-Encoding: gzip`——**别关**，alapi 按这个头判爬虫直接回 `code=429`；非 2xx / 空体 / 大小上限 / 传输失败归一成 `FetchError`；调用点只用 `fetch_text` / `fetch_json` / `fetch_bytes` / `send` / `send_raw`（后者**不过**状态码闸门，只给「状态码不重要、只要响应头」的 delta 握手预热用），**不要在插件里自建 `reqwest::Client`，也不要再逐个手写 `User-Agent`**；唯一例外是 `delta` —— kkrb 按 UA 拦，它刻意逐请求覆盖成完整浏览器 UA） |
+| 插件对外 HTTP | `crates/qqbot-plugins/src/http.rs`（**插件唯一的对外 HTTP 入口**：统一 20s 超时与 UA，客户端带 `Accept-Encoding: gzip`——**别关**，alapi 按这个头判爬虫直接回 `code=429`；非 2xx / 空体 / 大小上限 / 传输失败归一成 `FetchError`；调用点只用 `fetch_text` / `fetch_json` / `fetch_bytes` / `send` / `send_raw`（后者**不过**状态码闸门，只给「状态码不重要、只要响应头」的 delta 握手预热用），**不要在插件里自建 `reqwest::Client`，也不要再逐个手写 `User-Agent`**；刻意覆盖 UA 的只有 `delta`（kkrb 按 UA 拦）与 `bili` 的搜索/匿名 Cookie 请求（B 站搜索风控不稳定）） |
 | 插件配置 | 各插件自带 `XxxConfig`（如 `DailyConfig`），由 `PluginsConfig` 汇总传入 `register` |
 | 富媒体分片上传 / 秒传缓存 | `crates/qqbot-media/src/uploader.rs` |
 | 渲染服务、模板、词云布局 | `crates/qqbot-render/src/`。**卡片一律走 `Card`**（`card.rs`：几何常量 + 自动选 `card.svg` / `sections.svg` / `lines.svg`），插件面只有 `Reply::card`；通用的按名渲染 `RenderService::render_template` 留给 self-test 与未来模板。模板在 `templates/`，新增要加进 `BUILTIN_TEMPLATES`。**SVG 模板必须转义**（`&` 不转义会让 XML 解析失败，整张卡片渲染不出来）。长文卡（`lines.svg`：`.paragraph()` 自动折行 + `.note()` 灰底框）的 y 坐标由 `card.rs` 算好写进数据（`lines[].y` / `note.lines[].y`），**模板不重算几何**；折行用字宽估算（`wrap_text`，中文 1.0 / ASCII 0.55），因为高度要能在测试里断言，真实字宽会让同一份数据在不同机器上折出不同行数。`MAX_DIMENSION = 4096` 限的是**输出像素**，长文卡倍率由 `Card::fit_scale` 在 `2.0 / 1.5 / 1.0` 三档里自适应（30 行早报在 2.0 下会 `BadSize`） |

@@ -48,6 +48,8 @@ struct MockInner {
     ba_fuzzy: AtomicBool,
     /// 番剧更新页是否返回一个解析不出条目的页面（模拟站点改版）。
     bangumi_empty: AtomicBool,
+    /// B 站搜索是否返回两个标题完全一致、作者不同的视频。
+    bili_ambiguous: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -69,6 +71,7 @@ impl MockServer {
         daily_broken: false,
         ba_fuzzy: false,
         bangumi_empty: false,
+        bili_ambiguous: false,
     }
     }
 
@@ -96,6 +99,7 @@ struct MockBuilder {
     daily_broken: bool,
     ba_fuzzy: bool,
     bangumi_empty: bool,
+    bili_ambiguous: bool,
 }
 
 impl MockBuilder {
@@ -129,6 +133,11 @@ impl MockBuilder {
         self
     }
 
+    fn bili_ambiguous(mut self, on: bool) -> Self {
+        self.bili_ambiguous = on;
+        self
+    }
+
     async fn start(self) -> MockServer {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock server");
         let addr = listener.local_addr().unwrap();
@@ -141,6 +150,7 @@ impl MockBuilder {
             daily_broken: AtomicBool::new(self.daily_broken),
             ba_fuzzy: AtomicBool::new(self.ba_fuzzy),
             bangumi_empty: AtomicBool::new(self.bangumi_empty),
+            bili_ambiguous: AtomicBool::new(self.bili_ambiguous),
         });
 
         let inner_for_task = inner.clone();
@@ -212,8 +222,13 @@ async fn handle_conn(mut stream: tokio::net::TcpStream, inner: Arc<MockInner>, a
     });
 
     let (status, payload) = route(&method, &path, addr, &inner);
+    let cookie_headers = if path == "/" {
+        "Set-Cookie: buvid3=mock_buvid3; Path=/\r\nSet-Cookie: b_nut=mock_nut; Path=/\r\n"
+    } else {
+        ""
+    };
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{cookie_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
     let _ = stream.write_all(response.as_bytes()).await;
@@ -388,8 +403,100 @@ fn route(method: &str, path: &str, addr: SocketAddr, inner: &MockInner) -> (&'st
                 .to_string(),
         );
     }
+    // B 站搜索：默认返回一条与「测试稿件」精确同名的结果；
+    // 打开 bili_ambiguous 后，只有按最新发布排序才返回两条标题相同、作者不同的候选，
+    // 综合排序只给一条模糊结果 —— 复现线上默认排序把精确同名挤出头部的情况。
+    if path.starts_with("/x/web-interface/search/type") {
+        let result = if inner.bili_ambiguous.load(Ordering::Relaxed) {
+            if path.contains("order=pubdate") {
+                json!([
+                    {
+                        "type": "video",
+                        "bvid": "BV1mokxBtEZh",
+                        "title": "同名<em class=\"keyword\">测试稿件</em>",
+                        "pic": "//i0.hdslb.com/bfs/archive/a.jpg",
+                        "author": "作者甲"
+                    },
+                    {
+                        "type": "video",
+                        "bvid": "BV1aa411b7cd",
+                        "title": "同名测试稿件",
+                        "pic": "//i0.hdslb.com/bfs/archive/b.jpg",
+                        "author": "作者乙"
+                    }
+                ])
+            } else {
+                json!([{
+                    "type": "video",
+                    "bvid": "BV1mokxBtEZh",
+                    "title": "综合排序的<em class=\"keyword\">模糊结果</em>",
+                    "pic": "//i0.hdslb.com/bfs/archive/fuzzy.jpg",
+                    "author": "路人"
+                }])
+            }
+        } else {
+            json!([{
+                "type": "video",
+                "bvid": "BV1mokxBtEZh",
+                "title": "测试<em class=\"keyword\">稿件</em>",
+                "pic": "//i0.hdslb.com/bfs/archive/test.jpg",
+                "author": "测试UP"
+            }])
+        };
+        return (
+            "200 OK",
+            json!({
+                "code": 0,
+                "message": "OK",
+                "data": {"result": result}
+            })
+            .to_string(),
+        );
+    }
     // B 站稿件信息 + 封面。
     if path.starts_with("/x/web-interface/view") {
+        let bvid = path
+            .split_once("bvid=")
+            .and_then(|(_, tail)| tail.split('&').next())
+            .unwrap_or_default();
+        if bvid == "BV1aa411b7cd" {
+            return (
+                "200 OK",
+                json!({
+                    "code": 0,
+                    "message": "0",
+                    "data": {
+                        "bvid": bvid,
+                        "aid": 115914909417878i64,
+                        "title": "同名测试稿件",
+                        "pic": format!("http://{addr}/cover.jpg"),
+                        "pubdate": 1_759_000_000,
+                        "owner": {"name": "作者乙"},
+                        "stat": {"view": 999, "danmaku": 1, "coin": 2, "like": 3, "reply": 4, "share": 5}
+                    }
+                })
+                .to_string(),
+            );
+        }
+        if bvid == "BV1mokxBtEZh" && inner.bili_ambiguous.load(Ordering::Relaxed) {
+            return (
+                "200 OK",
+                json!({
+                    "code": 0,
+                    "message": "0",
+                    "data": {
+                        "bvid": bvid,
+                        "aid": 115914909417877i64,
+                        "title": "同名测试稿件",
+                        "pic": format!("http://{addr}/cover.jpg"),
+                        "pubdate": 1_759_000_000,
+                        "owner": {"name": "作者甲"},
+                        "stat": {"view": 12345, "danmaku": 67, "coin": 8, "like": 9, "reply": 10, "share": 11}
+                    }
+                })
+                .to_string(),
+            );
+        }
         return (
             "200 OK",
             json!({
@@ -522,6 +629,9 @@ fn route(method: &str, path: &str, addr: SocketAddr, inner: &MockInner) -> (&'st
             json!({"id": "OUT_MSG", "timestamp": "2026-09-28T10:00:00+08:00"}).to_string(),
         );
     }
+    if path == "/" {
+        return ("200 OK", "mock bilibili home".to_string());
+    }
     let _ = method;
     ("404 Not Found", json!({"err_code": 10001, "message": "unknown path"}).to_string())
 }
@@ -581,6 +691,8 @@ fn mock_plugins(mock: &MockServer) -> PluginsConfig {
         bili: qqbot_plugins::BiliConfig {
             view_api: format!("{}/x/web-interface/view?bvid=", mock.base_url()),
             card_api: format!("{}/x/web-interface/card?mid=", mock.base_url()),
+            search_api: format!("{}/x/web-interface/search/type", mock.base_url()),
+            cookie_api: format!("{}/", mock.base_url()),
             store: None,
         },
         bangumi: qqbot_plugins::BangumiConfig {
@@ -1790,6 +1902,141 @@ async fn bilibili_link_expands_once_into_a_single_card() {
         mock.all(|h| h.path == "/v2/groups/GBL/messages").len(),
         1,
         "同一条链接短时间内不该重复展开"
+    );
+}
+
+/// C1 的补充：B 站小程序卡片没有 `jump_url`，用标题搜索回退后仍发同一张卡片。
+/// 这里覆盖完整的真实装配链路：取匿名 Cookie → 搜索 → 选唯一同名 BV → 查稿 → 发送。
+#[tokio::test]
+async fn bilibili_miniapp_card_searches_by_title_and_expands() {
+    let mock = MockServer::start().await;
+    let dispatcher = build_stack(&mock).await;
+    let payload = json!({
+        "id": "BILI_CARD_1",
+        "author": {"member_openid": "U1"},
+        "content": "",
+        "group_openid": "GBC",
+        "message_type": 3,
+        "ark_data": {
+            "ark_name": "小程序",
+            "ark_type": "miniapp",
+            "fields": {
+                "title": "测试稿件",
+                "preview": "https://qq.ugcimg.cn/v1/opaque",
+                "source": "哔哩哔哩"
+            }
+        }
+    })
+    .to_string();
+
+    feed(&dispatcher, "GROUP_MESSAGE_CREATE", &payload).await;
+
+    let sends = mock.all(|h| h.path == "/v2/groups/GBC/messages");
+    assert_eq!(sends.len(), 1, "小程序卡片应当展开成一张消息");
+    let body: serde_json::Value = serde_json::from_str(&sends[0].body).unwrap();
+    assert_eq!(body["msg_type"], 2, "搜索结果仍走原 Markdown 卡片: {body}");
+    let md = body["markdown"]["content"].as_str().unwrap_or_default();
+    assert!(md.starts_with("## 测试稿件\n"), "{md}");
+    assert!(md.contains("BV1mokxBtEZh"), "{md}");
+
+    let homes = mock.all(|h| h.path == "/");
+    assert_eq!(homes.len(), 1, "首次搜索前取一次匿名 Cookie");
+    let searches = mock.all(|h| h.path.starts_with("/x/web-interface/search/type"));
+    assert_eq!(searches.len(), 1, "卡片没有链接，应当由标题搜索一次");
+    assert!(searches[0].path.contains("search_type=video"));
+    assert!(searches[0].path.contains("order=pubdate"), "{}", searches[0].path);
+    assert!(searches[0].path.contains("page_size=50"), "{}", searches[0].path);
+    assert_eq!(
+        mock.all(|h| h.path.starts_with("/x/web-interface/view")).len(),
+        1,
+        "选中 BV 后仍由稿件接口取得正式卡片数据"
+    );
+}
+
+/// C1 的同名歧义分支：不猜第一个结果，先发带作者名的可点击列表；
+/// 用户发送列表里的纯 BV 后，只查询并展开所选那条。
+#[tokio::test]
+async fn bilibili_miniapp_ambiguous_card_sends_author_choices_then_expands_sent_bv() {
+    use qqbot_plugins::task::cmd_input;
+
+    let mock = MockServer::builder().bili_ambiguous(true).start().await;
+    let dispatcher = build_stack(&mock).await;
+    let payload = json!({
+        "id": "BILI_MULTI_1",
+        "author": {"member_openid": "U1"},
+        "content": "",
+        "group_openid": "GBMC",
+        "message_type": 3,
+        "ark_data": {
+            "ark_name": "小程序",
+            "ark_type": "miniapp",
+            "fields": {
+                "title": "同名测试稿件",
+                "preview": "https://qq.ugcimg.cn/v1/opaque",
+                "source": "哔哩哔哩"
+            }
+        }
+    })
+    .to_string();
+
+    feed(&dispatcher, "GROUP_MESSAGE_CREATE", &payload).await;
+
+    let sends = mock.all(|h| h.path == "/v2/groups/GBMC/messages");
+    assert_eq!(sends.len(), 1, "先发一条候选列表，不能提前逐条查稿或发卡片");
+    let list_body: serde_json::Value = serde_json::from_str(&sends[0].body).unwrap();
+    assert_eq!(list_body["msg_type"], 2, "候选列表走 Markdown");
+    assert_eq!(list_body["msg_id"], "BILI_MULTI_1");
+    let list = list_body["markdown"]["content"].as_str().unwrap_or_default();
+    assert!(list.starts_with("## 找到多个同名视频\n\n"), "{list}");
+    assert!(list.contains(&cmd_input("BV1mokxBtEZh", "作者甲")), "{list}");
+    assert!(list.contains(&cmd_input("BV1aa411b7cd", "作者乙")), "{list}");
+    assert!(list.contains("点击作者名，再按发送即可展开对应视频"), "{list}");
+    let searches = mock.all(|h| h.path.starts_with("/x/web-interface/search/type"));
+    assert_eq!(searches.len(), 1, "综合排序拿不到同名时，最新发布一次就应取全候选");
+    assert!(searches[0].path.contains("order=pubdate"), "{}", searches[0].path);
+    assert!(searches[0].path.contains("page_size=50"), "{}", searches[0].path);
+    assert_eq!(
+        mock.all(|h| h.path.starts_with("/x/web-interface/view")).len(),
+        0,
+        "发送列表时不应逐个请求稿件详情"
+    );
+
+    // 模拟用户点击第二项的“作者乙”，输入框里得到纯 BV，然后按下发送。
+    let selection = group_text("BILI_MULTI_CHOICE", "BV1aa411b7cd", "GBMC");
+    feed(&dispatcher, "GROUP_MESSAGE_CREATE", &selection).await;
+
+    let sends = mock.all(|h| h.path == "/v2/groups/GBMC/messages");
+    assert_eq!(sends.len(), 2, "选定后只追加所选视频的卡片");
+    let chosen: serde_json::Value = serde_json::from_str(&sends[1].body).unwrap();
+    assert_eq!(chosen["msg_type"], 2);
+    assert_eq!(chosen["msg_id"], "BILI_MULTI_CHOICE", "卡片回复在用户的选择消息上");
+    let md = chosen["markdown"]["content"].as_str().unwrap_or_default();
+    assert!(md.starts_with("## 同名测试稿件\n"), "{md}");
+    assert!(md.contains("UP：作者乙"), "作者和 BV 都来自所选稿件: {md}");
+    assert!(md.contains("\nBV1aa411b7cd\n"), "{md}");
+    assert!(!md.contains("BV1mokxBtEZh"), "不能把未选的同名稿件发出来: {md}");
+
+    let views = mock.all(|h| h.path.starts_with("/x/web-interface/view"));
+    assert_eq!(views.len(), 1, "只应查询用户点选的那条稿件");
+    assert!(views[0].path.contains("bvid=BV1aa411b7cd"), "{}", views[0].path);
+    assert_eq!(
+        mock.all(|h| h.path.starts_with("/x/web-interface/search/type")).len(),
+        1,
+        "选择是直接按 BV 处理，不应再次搜索标题"
+    );
+
+    // 同一个 BV 再发送一次：沿用原有 CardClaim 去重，不重复请求、不重复发卡片。
+    let duplicate = group_text("BILI_MULTI_CHOICE_2", "BV1aa411b7cd", "GBMC");
+    feed(&dispatcher, "GROUP_MESSAGE_CREATE", &duplicate).await;
+    assert_eq!(
+        mock.all(|h| h.path == "/v2/groups/GBMC/messages").len(),
+        2,
+        "同会话短时间内重复选择同一 BV 不应刷屏"
+    );
+    assert_eq!(
+        mock.all(|h| h.path.starts_with("/x/web-interface/view")).len(),
+        1,
+        "命中去重后无需再次取稿"
     );
 }
 

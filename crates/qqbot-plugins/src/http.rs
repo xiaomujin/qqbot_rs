@@ -29,7 +29,8 @@ pub const BULK_TIMEOUT: Duration = Duration::from_secs(300);
 ///
 /// 由 [`build_client`] 装在 client 上，所以所有请求都自动携带 ——
 /// 调用点**不要**再逐个手写 `.header("User-Agent", …)`：漏一处就会被上游按
-/// 默认 UA 拦掉（tarkov 状态站就按 UA 拦）。
+/// 默认 UA 拦掉（tarkov 状态站就按 UA 拦）。目前刻意覆盖的只有 `delta`
+/// （kkrb 按 UA 拦）与 `bili` 的搜索/匿名 Cookie 请求（B 站搜索风控不稳定）。
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) qqbot-rs";
 
 /// 图片 / 附件的默认大小上限（32 MiB）。

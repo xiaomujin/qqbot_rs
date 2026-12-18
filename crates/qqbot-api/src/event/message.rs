@@ -104,6 +104,25 @@ pub struct ArkData {
     pub fields: Option<serde_json::Value>,
 }
 
+/// 顶层结构化卡片的只读视图。
+///
+/// 字段名是协议知识，留在事件模型里；插件只读取这里暴露的值，不再自己
+/// 从 `serde_json::Value` 里摸。只有 `ark_data` 在消息顶层时才返回 ——
+/// 引用、聊天记录里的卡片不属于当前这条消息，不能被顺手展开。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArkCard<'a> {
+    /// 卡片类型，如 `miniapp` / `tuwen`。
+    pub ark_type: Option<&'a str>,
+    /// 卡片标题。小程序卡片没有链接时，标题是唯一可用于反查的文本。
+    pub title: Option<&'a str>,
+    /// 来源名称，如 `哔哩哔哩`。
+    pub source: Option<&'a str>,
+    /// 预览图地址。QQ 小程序卡片给的是转存后的地址，不一定是上游 CDN。
+    pub preview: Option<&'a str>,
+    /// 可跳转卡片带的真实地址；小程序卡片通常没有。
+    pub jump_url: Option<&'a str>,
+}
+
 /// 消息元素（支持递归嵌套）。
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct MsgElement {
@@ -273,16 +292,30 @@ impl MessageEvent {
 
     /// 结构化卡片里的跳转地址（`ark_data.fields.jump_url`）。
     ///
-    /// 实测两种卡片，差别决定「能不能解析」：
+    /// 实测两种卡片，差别决定**有没有现成链接**：
     /// - `ark_type = "tuwen"`（图文分享）带 `jump_url`，B 站分享常见
     ///   `https://b23.tv/…` —— 这是卡片消息里**唯一**能拿到的真实地址；
     /// - `ark_type = "miniapp"`（小程序卡片）的 fields 只有
     ///   `title` / `preview` / `source`，**根本没有链接**。从 App 直接分享到群里
-    ///   默认生成的就是这一种，任何代码都救不回来，只能请用户贴链接。
+    ///   默认生成的就是这一种；没有链接不等于没法解析，插件可按标题反查稿件。
     ///
     /// 协议知识放在这里：调用方不要再自己去 `fields` 里摸字段名。
     pub fn ark_jump_url(&self) -> Option<&str> {
-        self.ark_data.as_ref()?.fields.as_ref()?.get("jump_url")?.as_str()
+        self.ark_card()?.jump_url
+    }
+
+    /// 当前消息顶层 `ark_data` 的只读视图。
+    pub fn ark_card(&self) -> Option<ArkCard<'_>> {
+        let data = self.ark_data.as_ref()?;
+        let fields = data.fields.as_ref();
+        let string = |name: &str| fields.and_then(|v| v.get(name)).and_then(serde_json::Value::as_str);
+        Some(ArkCard {
+            ark_type: data.ark_type.as_deref(),
+            title: string("title"),
+            source: string("source"),
+            preview: string("preview"),
+            jump_url: string("jump_url"),
+        })
     }
 
     /// 第一个附件。
@@ -383,7 +416,8 @@ mod tests {
         assert_eq!(ev.plain_text(), "帮助");
     }
 
-    /// 卡片消息：只有图文分享（`tuwen`）带 `jump_url`，小程序卡片里没有链接。
+    /// 卡片消息：只有图文分享（`tuwen`）带 `jump_url`，小程序卡片里没有链接，
+    /// 但标题、来源和预览图仍可从协议层读出。
     #[test]
     fn ark_jump_url_is_only_on_tuwen_cards() {
         let tuwen: MessageEvent = serde_json::from_str(
@@ -393,6 +427,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tuwen.ark_jump_url(), Some("https://b23.tv/AkGRfOj?share_medium=android"));
+        assert_eq!(tuwen.ark_card().and_then(|c| c.title), Some("t"));
 
         let miniapp: MessageEvent = serde_json::from_str(
             r#"{"id":"M2","message_type":3,"ark_data":{"ark_name":"小程序","ark_type":"miniapp","fields":{
@@ -400,9 +435,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(miniapp.ark_jump_url(), None, "小程序卡片里根本没有链接");
+        let card = miniapp.ark_card().expect("小程序卡片必须能读出字段");
+        assert_eq!(card.ark_type, Some("miniapp"));
+        assert_eq!(card.title, Some("t"));
+        assert_eq!(card.preview, Some("https://x/y"));
+        assert_eq!(card.source, Some("哔哩哔哩"));
 
         let plain: MessageEvent = serde_json::from_str(r#"{"id":"M3","content":"hi"}"#).unwrap();
         assert_eq!(plain.ark_jump_url(), None, "没有卡片时不能凭空造一个");
+        assert!(plain.ark_card().is_none());
     }
 
     /// 目标推导与发送者：群聊看 `group_openid` + `member_openid`，

@@ -1471,6 +1471,7 @@ dependencies = [
  "async-trait",
  "jieba-rs",
  "metrics",
+ "qqbot-api",
  "qqbot-core",
  "qqbot-media",
  "qqbot-render",
